@@ -99,3 +99,18 @@ However, telemetry showed `upd/s=175..285` while the engine sound warbled contin
   - `under/s=0`, `hz/s=0`, `resync/s=0`, `drop/s=0`, `wave/s=0`, `ge7/s=0`
   - `cuN/s=120`, `cuZ/s=48..81` (up to `344` at race start), `camZ/s=3288..20505/s`, **`camFix/s == camZ/s` (100% caught)**
   - Pause/unpause cleanly dropped to `cuZ=0, cuN=0, camZ=0, camFix=0`.
+
+## 6. Menu Navigation Sensitivity at High FPS
+
+### 6.1 Root Cause: Frame-Counted Auto-Repeat in `Input::IsRepeat` (`0x008434C0`)
+- Each input device keeps an array of 16-byte button records (`*(device + 8) + idx * 16`). The per-frame update (`0x008431B0`, called from `0x008435A0`) sets the record's `uint16` hold counter (`+6`) to `0` on release and adds `1` every rendered frame while held, so it is `1` on the press frame.
+- `Input::IsRepeat(device, idx, delay, period)` (`__thiscall`, `ret 0xC`) returns `true` when `count == 1`, `false` while `count < delay`, `true` when `period == 0`, otherwise `(count - delay) % period == 0`.
+- The gamepad/keyboard-to-UI translator (`0x00C34B00..0x00C35500`) calls it with `delay = 20`, `period = 3` for the four directions (button indices `0x4D..0x50`) before posting `ButtonUp/Down/Left/Right` messages (`0xA219300F..0xA2193012`) to the Lua screens via `0x0074AD00`. Other callers use e.g. `16/4` and `16/0`.
+- Because the counter counts frames, at 280 FPS the first repeat comes after `71 ms` instead of `333 ms` and repeats run at `~93/s` instead of `20/s`. A normal ~100 ms tap registers as press + 1-2 repeats.
+- Thumbstick axes (`StickLeftX/Y`, `0xA2193023/24`) are posted every frame with their analog value; that path was not changed.
+
+### 6.2 The Fix (`FixMenuRepeat=1`, `MenuRepeatHz=60`)
+- Entry hook on `0x008434C0` (7 stolen bytes: `mov eax,[esp+4]; mov ecx,[ecx+8]`). Per button record a side table stores the press time (QPC) and a time-based virtual count `1 + floor(elapsed * 60 Hz)`, updated once per frame (detected by a change in the raw counter, a new press on `count == 1`, or a >50 ms gap).
+- `count == 1` still returns `true` on the exact press frame. For `period > 0` the hook returns `true` only on frames where the virtual count crosses a repeat point (`v >= delay`, `(v - delay) % period == 0`), so repeats happen exactly where they would at 60 FPS. `period == 0` ("held long enough") stays a continuous check (`virtual >= delay`). The game's raw counter is never modified.
+- Hands-on verification at ~280 FPS (DXVK): one tap = one entry, holding gives the 60 FPS cadence, audio unaffected, clean quit.
+

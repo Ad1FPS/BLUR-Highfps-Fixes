@@ -931,6 +931,160 @@ bool __fastcall Hook_VehSetDynamicsRpm(void* thisPtr, void* /*edx*/, void* handl
                : false;
 }
 
+// ---------------------------------------------------------------------------
+// 10. Frame-rate independent menu auto-repeat (0x008434C0).
+// ---------------------------------------------------------------------------
+typedef bool (__thiscall *FnInputIsRepeat)(void* device, uint32_t idx, uint32_t delay, uint32_t period);
+FnInputIsRepeat g_origInputIsRepeat = nullptr;
+
+namespace
+{
+struct RepeatState
+{
+    const void* record;      // key: address of the 16-byte button record
+    uint16_t lastRawCount;   // hold counter seen at the last state update
+    LONGLONG lastSeenQpc;    // QPC time of the last state update
+    LONGLONG pressQpc;       // QPC time of the press frame
+    uint32_t prevVirtual;    // virtual (time-based) count of the previous frame
+    uint32_t curVirtual;     // virtual count of the current frame
+};
+const size_t kRepeatSlots = 512;   // power of two
+RepeatState g_repeatStates[kRepeatSlots] = {};
+CRITICAL_SECTION g_repeatLock;
+bool g_repeatLockInitialized = false;
+
+RepeatState* FindOrClaimRepeatSlot(const void* record, bool* justClaimed)
+{
+    if (justClaimed != nullptr)
+    {
+        *justClaimed = false;
+    }
+
+    const size_t start = ((uintptr_t)record >> 4) & (kRepeatSlots - 1);
+    for (size_t probe = 0; probe < kRepeatSlots; ++probe)
+    {
+        RepeatState& slot = g_repeatStates[(start + probe) & (kRepeatSlots - 1)];
+        if (slot.record == record)
+        {
+            return &slot;
+        }
+        if (slot.record == nullptr)
+        {
+            slot.record = record;
+            if (justClaimed != nullptr)
+            {
+                *justClaimed = true;
+            }
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+} // namespace
+
+bool CallOriginalInputIsRepeat(void* device, uint32_t idx, uint32_t delay, uint32_t period)
+{
+    return (g_origInputIsRepeat != nullptr)
+               ? g_origInputIsRepeat(device, idx, delay, period)
+               : false;
+}
+
+bool __fastcall Hook_InputIsRepeat(void* device, void* /*edx*/, uint32_t idx, uint32_t delay, uint32_t period)
+{
+    if (device == nullptr || !Config_Get().fixMenuRepeat || !g_repeatLockInitialized ||
+        g_qpcFrequency <= 0)
+    {
+        return CallOriginalInputIsRepeat(device, idx, delay, period);
+    }
+
+    uint8_t* array = *reinterpret_cast<uint8_t* const*>(
+        reinterpret_cast<const uint8_t*>(device) + 8);
+    if (array == nullptr)
+    {
+        return CallOriginalInputIsRepeat(device, idx, delay, period);
+    }
+
+    uint8_t* record = array + (size_t)idx * 16;
+    const uint16_t c = *reinterpret_cast<const volatile uint16_t*>(record + 6);
+    const uint16_t d = (uint16_t)delay;
+    const uint16_t p = (uint16_t)period;
+
+    if (c == 0)
+    {
+        return false;
+    }
+
+    uint32_t prev = 0;
+    uint32_t cur = 0;
+
+    EnterCriticalSection(&g_repeatLock);
+
+    bool justClaimed = false;
+    RepeatState* slot = FindOrClaimRepeatSlot(record, &justClaimed);
+    if (slot == nullptr)
+    {
+        LeaveCriticalSection(&g_repeatLock);
+        return CallOriginalInputIsRepeat(device, idx, delay, period);
+    }
+
+    LARGE_INTEGER nowCounter;
+    QueryPerformanceCounter(&nowCounter);
+    const LONGLONG now = nowCounter.QuadPart;
+    const LONGLONG staleLimit = g_qpcFrequency / 20;
+
+    if (c != slot->lastRawCount || c == 1 || now - slot->lastSeenQpc > staleLimit)
+    {
+        if (justClaimed || c == 1 || c < slot->lastRawCount ||
+            now - slot->lastSeenQpc > staleLimit)
+        {
+            slot->pressQpc = now - ((LONGLONG)(c - 1) * g_qpcFrequency) / 60;
+            slot->prevVirtual = 0;
+        }
+        else
+        {
+            slot->prevVirtual = slot->curVirtual;
+        }
+
+        const LONGLONG hz = (LONGLONG)Config_Get().menuRepeatHz;
+        uint32_t virtualCount = 1u + (uint32_t)(((now - slot->pressQpc) * hz) / g_qpcFrequency);
+        if (virtualCount < slot->prevVirtual)
+        {
+            virtualCount = slot->prevVirtual;
+        }
+        slot->curVirtual = virtualCount;
+        slot->lastRawCount = c;
+        slot->lastSeenQpc = now;
+    }
+
+    prev = slot->prevVirtual;
+    cur = slot->curVirtual;
+
+    LeaveCriticalSection(&g_repeatLock);
+
+    if (c == 1)
+    {
+        return true;
+    }
+
+    if (p == 0)
+    {
+        return cur >= (uint32_t)d;
+    }
+
+    const uint32_t delay32 = (uint32_t)d;
+    const uint32_t period32 = (uint32_t)p;
+    const uint32_t prevLimit = prev + 1;
+    const uint32_t minimum = (delay32 >= 2) ? delay32 : 2u;
+    const uint32_t lo = (prevLimit > minimum) ? prevLimit : minimum;
+    if (lo > cur)
+    {
+        return false;
+    }
+
+    const uint32_t first = delay32 + ((lo - delay32 + period32 - 1u) / period32) * period32;
+    return first <= cur;
+}
+
 bool g_hooksInstalled = false;
 
 void Hooks_InstallAll()
@@ -995,6 +1149,14 @@ void Hooks_InstallAll()
     if (config.fixAudioClockFloat)
     {
         InstallAudioClockFloatPatch();
+    }
+
+    InitializeCriticalSection(&g_repeatLock);
+    g_repeatLockInitialized = true;
+    if (config.fixMenuRepeat)
+    {
+        InstallEntryHook(SIG_INPUT_ISREPEAT, 7, (uintptr_t)&Hook_InputIsRepeat,
+                         (void**)&g_origInputIsRepeat, "Input::IsRepeat");
     }
 
     if (config.fixCameraVelocity || config.logTelemetry)

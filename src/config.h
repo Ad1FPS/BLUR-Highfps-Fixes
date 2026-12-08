@@ -13,6 +13,8 @@ struct AudioFixConfig
     int  audioSleepMs;          // AudioSleepMs (-1 = leave the game's value untouched)
     bool fixAudioClockFloat;    // FixAudioClockFloat
     bool fixCameraVelocity;     // FixCameraVelocity
+    bool fixMenuRepeat;         // FixMenuRepeat
+    int  menuRepeatHz;          // MenuRepeatHz (reference rate the game's frame counts were tuned for)
 };
 
 // Loads (and if necessary creates) blur_audiofix.ini next to the supplied module.

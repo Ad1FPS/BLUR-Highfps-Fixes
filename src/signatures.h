@@ -103,6 +103,11 @@ static const uint8_t SIG_VEH_SET_RPM_CALL_BYTES[5] = {
     0xE8, 0x3C, 0x1E, 0x8B, 0xFF
 };
 
+// 0x008434C0 - Input::IsRepeat entry (mov eax, [esp+4]; mov ecx, [ecx+8]; shl eax, 4).
+static const uint8_t SIG_INPUT_ISREPEAT_BYTES[10] = {
+    0x8B, 0x44, 0x24, 0x04, 0x8B, 0x49, 0x08, 0xC1, 0xE0, 0x04
+};
+
 static const PatchSignature SIG_AUDIOGRAPH_SCRATCH = {
     "AudioGraph::GetAudioScratchBuf", 0x00563215u, SIG_AUDIOGRAPH_SCRATCH_BYTES, 16
 };
@@ -171,6 +176,10 @@ static const PatchSignature SIG_VEH_SET_RPM_CALL = {
     "VehicleAudio SetDynamicsRPM call", 0x00C8492Fu, SIG_VEH_SET_RPM_CALL_BYTES, 5
 };
 
+static const PatchSignature SIG_INPUT_ISREPEAT = {
+    "Input::IsRepeat", 0x008434C0u, SIG_INPUT_ISREPEAT_BYTES, 10
+};
+
 static const PatchSignature kAllSignatures[] = {
     SIG_AUDIOGRAPH_SCRATCH,
     SIG_DSOUND_WRITE,
@@ -188,7 +197,8 @@ static const PatchSignature kAllSignatures[] = {
     SIG_CAMERA_MGR_UPDATE,
     SIG_VOICE1_SETPITCH,
     SIG_VOICE2_SETPITCH,
-    SIG_VEH_SET_RPM_CALL
+    SIG_VEH_SET_RPM_CALL,
+    SIG_INPUT_ISREPEAT
 };
 
 static const size_t kAllSignaturesCount = sizeof(kAllSignatures) / sizeof(kAllSignatures[0]);

@@ -38,9 +38,16 @@ const char kDefaultIni[] =
     "\r\n"
     "; Preserve the last valid camera velocity on 0-tick high-FPS frames so\r\n"
     "; ListenerVelocity never drops to zero and triggers Doppler pitch warble.\r\n"
-    "FixCameraVelocity=1\r\n";
+    "FixCameraVelocity=1\r\n"
+    "\r\n"
+    "; Make menu auto-repeat (holding or tapping arrows / D-pad) behave like at 60 FPS\r\n"
+    "; instead of speeding up with the frame rate.\r\n"
+    "FixMenuRepeat=1\r\n"
+    "\r\n"
+    "; Reference rate for menu auto-repeat timing (20-240, default 60). Lower = slower repeats.\r\n"
+    "MenuRepeatHz=60\r\n";
 
-AudioFixConfig g_config = { true, false, false, true, 1, true, true };
+AudioFixConfig g_config = { true, false, false, true, 1, true, true, true, 60 };
 
 char g_moduleDir[MAX_PATH] = { 0 };
 char g_iniPath[MAX_PATH * 2] = { 0 };
@@ -136,6 +143,16 @@ void Config_Load(HMODULE hSelfModule)
     }
     g_config.fixAudioClockFloat = ReadBool("FixAudioClockFloat", true);
     g_config.fixCameraVelocity = ReadBool("FixCameraVelocity", true);
+    g_config.fixMenuRepeat = ReadBool("FixMenuRepeat", true);
+    g_config.menuRepeatHz = ReadInt("MenuRepeatHz", 60);
+    if (g_config.menuRepeatHz < 20)
+    {
+        g_config.menuRepeatHz = 20;
+    }
+    if (g_config.menuRepeatHz > 240)
+    {
+        g_config.menuRepeatHz = 240;
+    }
 }
 
 const AudioFixConfig& Config_Get()
