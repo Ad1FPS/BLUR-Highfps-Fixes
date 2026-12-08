@@ -19,6 +19,8 @@ struct AudioFixConfig
     int  maxAudiblePerks;        // MaxAudiblePerks (-1 = leave the game's value untouched)
     bool fixHexEditCollateral;   // FixHexEditCollateral (group A)
     bool fixMotionBlur;          // FixMotionBlur
+    bool fixDynObjCullDistance;  // FixDynObjCullDistance
+    int  dynObjPoolSlots;        // DynObjPoolSlots
 };
 
 // Loads (and if necessary creates) blur_audiofix.ini next to the supplied module.

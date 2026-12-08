@@ -136,7 +136,14 @@ However, telemetry showed `upd/s=175..285` while the engine sound warbled contin
 ### 8.2 The Fix (`FixHexEditCollateral=1`)
 - Reads the live constant; if it is not `60.0` (and within 30..1000), every CVar value/default that still equals it exactly is set to `60.0`, at install time and re-checked once per frame from the `AudioManager::Update` hook. No-op on a stock exe; deliberate overrides are left alone.
 - Verified: log shows all 8 restored at load; live reads show `60` throughout; in-game testing confirmed Shocks back to normal size, handling unchanged.
-- Not done: the remaining ~35 game-code refs to `60.0` and 29 to the `1/60` floats are unclassified (some are genuine seconds-to-ticks conversions that must follow the tick rate). No symptom currently points at them.
+- **Shunt minimum speed:** the Shunt launch code (`0x00BEB97E`, `movss xmm6,[0x00E648B8]`) stores the projectile's minimum speed from the shared constant. The movement code (`0x00BF2270`) clamps speed to at least that minimum, and the minimum beats `Perks.Shunt.MaxSpeed` (110), so hex-edited Shunts always flew at >= 120 instead of 60..110 (cruise 80). The fix redirects that load to a private `60.0`. Verified in game: incoming Shunts slow down and are dodgeable again. Integration is dt-based (`0x00BF27A0` sub-steps of 1/60, which become 1/120: harmless); acceleration is +0.25 per tick (2x per second at 120 ticks, minor, left alone).
+
+### 8.3 Full audit of the shared constants
+All 78 code references to `60.0` (`0x00E648B8`) and the `1/60` floats (`0x00E65A2C`, `0x00E67C80`) were classified (tick-rate use vs. unrelated "magic" 60). `0x010D9F70` is the runtime dt global, not a constant.
+- **Tick-rate uses (correct to follow the edit):** seconds <-> ticks quantisation (`0x00418FF7`, `0x0042261F`, `0x00422816`, `0x0042CB6E`, `0x00422B3F`), fixed-step dt arguments (`0x0041AE9C`, `0x007CF318`..`0x007CF3A0`, `0x007F6C48`, `0x007F6CB0`, `0x00C70A54`), dt clamps (`0x0084F5D6`, `0x0042E4AF`), sub-step counts (`0x007E23DE`), microseconds -> ticks (`0x007BA7A9`), spring/decay `dt*60` terms (`0x00CA09E8`, `0x00CA2768`, `0x00CA80D0`..`0x00CA8662`).
+- **Fixed (operand redirected to a private constant):** `0x004C01AD` km/min -> km/h in vehicle setup (result `+0x33c` caps the AI speed planner's corner-speed profile `sqrt(r*mu*9.81)`), `0x004C2B13` fallback 60 mph, `0x008DDBD8` rev/min -> rev/s rotation step, `0x0073B294` seconds -> minutes for the days/hours/minutes display, `0x00B06E77` 1/(90-30) degree ramp. The 1/60 redirects are gated on the 1/60 cell itself (it can be edited independently of the 60).
+- **Not changed:** construction-time stores that may run before the DLL installs (blob-shadow LOD distance `0x004231CB`/`0x00731196`, camera constructor params `0x0058D53B`/`0x0058DBC9`/`0x0058DD61`); `0x008C8663` (rad/s -> RPM, consumer not traced); unclassified (`0x00414A7F`/`0x0041554F`, `0x0043F837`, `0x00592DF1`, `0x00673073`, `0x00705EE9`, `0x00C0ECBB`, `0x00BB02A7`, `0x00C60986`/`0x00C61A16`, `+0x24` component defaults at `0x008A24C0`/`0x00B4E765`/`0x00B62470`); `0x007C1895` (slip * 60 in the vehicle physics step, likely a genuine 1/dt). Debug/UI coordinates (`0x005B5845`, `0x0088A0AC`) and console slider ranges are cosmetic.
+- Per-tick logic without dt (runs 2x per second at 120 ticks) exists in places, e.g. the random tick delays in the state machine at `0x00B11530` and the Shunt acceleration; not addressed.
 
 ## 9. Motion Blur at High FPS
 
@@ -150,9 +157,21 @@ However, telemetry showed `upd/s=175..285` while the engine sound warbled contin
 - First attempt: keep the previous view on 0-tick frames and scale `ShutterAngle` by tick/60. Blur appeared, but its strength varied from frame to frame (the gap to the frozen view depended on where a frame fell between ticks, and the camera also moves on 0-tick frames).
 - Final version: entry hook on `0x00589D00` (6 stolen bytes) keeps a short per-camera history of the view at each call (pos, rotation quaternion, total FOV, timestamped with QPC) and writes the pose from **1/60 s ago** (linear position/FOV, normalised-lerp rotation) into the previous-view slot. That is exactly what the previous view holds at stock 60 FPS, so blur strength matches 60 FPS at any frame rate and any tick rate. The shutter angle is no longer touched. At <= 60 FPS the game's own value is kept.
 - `Camera::GetVelocity` (`0x005894B0`) computes `(pos - prevPos) / dt` from the same slot, so the velocity hook recomputes it from the game's own previous position (saved right after the original `BeginUpdate`); audio Doppler is unaffected.
-- Verified in-game at ~280 FPS: blur consistent across screenshots in a race; engine audio still clean.
+- Verified in game at ~280 FPS: blur consistent across screenshots in a race; engine audio still clean.
 
 ## 10. Showroom Camera (not fixed)
 - Auto-spin is correct at high FPS; manual right-stick rotation is too fast. Dropped after three attempts (rarely used feature); documented as a known issue.
 - Findings: the showroom camera reads the right stick itself through `Input_GetAxisRaw` (`0x00843590`) at `0x00B6B533`/`0x00B6B546` (axes 6/7, ~1 call per rendered frame, silent in races). Neither the menu stick messages (`0xA2193025/26`, posted at `0x00C35454`/`0x00C354B7`) nor the front-end raw reader (`0x00C333F0`) are involved.
 - In manual mode `0x00B68D70` turns the stick into a target heading/elevation (`x * pi * scale + offset`, clamped), and `0x00B6B5B6` eases toward it per frame with `heading = heading * a + target * (1 - a)`, `a = params[+0x3C]` (`params = cam+0xD8`). Rewriting `a` to `a^(60*dt)` before the easing made no noticeable difference, so the frame-rate-dependent part is elsewhere (possibly the target itself or a downstream accumulation); not pursued further.
+
+## 11. Dense-Pack Sound Dropouts
+
+### 11.1 Findings
+- No global voice cap: the mixer's active voice list (`0x0054DB60`, linked via `+0x44`) peaked at ~100 voices in a 20-car pack.
+- **Cull-distance bug:** the dynamic-object update path at `0x00C7CC3E` (`comiss xmm0, [0x01246FD4]`) compares the squared listener distance with the raw `Audio.MessageHandler.DynamicObjects.CullDistance` (`350.0`), so object sounds were suspended at `sqrt(350)` ≈ 19 m. The start path (`0x00C7C2B0`) squares it correctly.
+- **8-slot dynamic-object pool:** static object at `0x01246A88` (`int` statistic + 8 slots of `0x1C`). `Find` `0x00C78D60`, `Alloc` `0x00C78DB0` (first free slot, else steals the busy slot with the oldest start time at `+0x0C`), `Free` `0x00C78ED0`; a cleanup loop at `0x00C8A38A` stops all slots. Only message type 5 uses it (gated by `UsePool` at `0x0124696C`). Telemetry: 109 of 281 allocations in one race stole a still-playing sound. The pool's counter is only a statistic and drifts negative (frees match empty slots); the allocator never reads it.
+- Ruled out: `MaxNoCollisions` (never read), command-queue drops (0), `MaxAudiblePerks` overflow (rare at 8).
+
+### 11.2 The Fix
+- `FixDynObjCullDistance=1`: redirects the compare's memory operand to a float holding `CullDistance²`, refreshed every frame.
+- `DynObjPoolSlots=32`: replaces the three pool functions with equivalents on our own buffer (`8`..`128` slots, identical slot layout and steal rule) and redirects the cleanup loop's start/end addresses. Result: 8 of 348 allocations stole (one start-line burst), occupancy drains normally between races.

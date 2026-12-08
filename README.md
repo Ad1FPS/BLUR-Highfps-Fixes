@@ -40,8 +40,10 @@ See [docs/analysis.md](docs/analysis.md) for the full reverse-engineering breakd
 - **`FixScratchBuffer=0` (optional, off by default):** Can expand `AudioGraph::Process`'s hardcoded 7-thread DSP scratch pool (`0x00563215`) to 64 slots. Telemetry showed Blur never uses more than 7 worker slots, so it's normally not needed.
 - **`FixMenuRepeat=1`:** Hooks `Input::IsRepeat` (`0x008434C0`) and evaluates the game's delay/period against real time since the press (converted to a virtual `60 Hz` count, adjustable with `MenuRepeatHz`) instead of rendered frames. The first press still registers on the exact frame; repeats land where they would at 60 FPS.
 - **`FixVehicleSuspendDelay=1`:** Measures the frame rate (smoothed) once per audio frame and scales the suspend delay so it stays at the intended ~0.5 s (e.g. ~140 frames at 280 FPS). It is never set below the game's own `30`. With it, suspends dropped from 23-37/s to 0-1/s in the same kind of race.
-- **`FixHexEditCollateral=1`:** Detects the hex-edited value of the shared constant and puts those settings back to their stock `60`. Only values that still equal the edited constant are touched, so it does nothing on an unedited exe and respects anything you changed on purpose. The tick rate itself (your higher simulation rate) is not affected.
+- **`FixHexEditCollateral=1`:** Detects the hex-edited value of the shared constant and puts those settings back to their stock `60`. Only values that still equal the edited constant are touched, so it does nothing on an unedited exe and respects anything you changed on purpose. It also fixes a few spots in the game code that used the same number for something else: most noticeably the Shunt, which flew at 120+ instead of its normal 60-110 (incoming Shunts were much harder to dodge), plus the AI's top-speed estimate, a fallback speed, an RPM conversion, a 30-90 degree ramp and the days/hours/minutes time display. The tick rate itself (your higher simulation rate) is not affected.
 - **`FixMotionBlur=1`:** Motion blur compares the current camera view with the previous frame's. At 60 FPS that is 1/60 s of movement; at 280 FPS it's a sliver (and on frames where the simulation doesn't advance, nothing), so the blur mostly vanished. The fix keeps a short history of camera positions and always compares against where the camera was 1/60 s ago, so blur strength matches 60 FPS at any frame rate, with or without the hex edit. Camera velocity for audio still uses the game's own data. `0` gives the game's own (mostly blur-free) look at high FPS.
+- **`FixDynObjCullDistance=1`:** Sounds of physical objects (impacts, debris, power-up hits) are meant to be cut off beyond `350 m`, but one check compares a squared distance against the unsquared limit, so they were cut at about `19 m`. The fix points that check at the squared value, so it follows `Audio.MessageHandler.DynamicObjects.CullDistance` as intended.
+- **`DynObjPoolSlots=32`:** The game tracks at most `8` of those object sounds at once and cuts the oldest when a ninth starts. In a race telemetry showed `39%` of new object sounds cutting off one that was still playing. The fix gives the pool `32` slots (configurable, `8` = game's own), which brought that down to about `2%`.
 - **`MaxAudiblePerks=-1` (optional):** The game lets at most `4` power-up sounds play at once. Set this to `1`..`16` to change that cap; `-1` keeps the game's value.
 - **Zero-overhead release mode:** `LogTelemetry=0` by default — no log file is created and telemetry-only hooks/checks are skipped unless you explicitly turn logging on.
 
@@ -70,8 +72,10 @@ All options live under `[AudioFix]` and take effect on the next game launch (`1`
 | `FixMenuRepeat` | `1` | Makes menu auto-repeat time-based so tapping/holding arrows or the D-pad behaves like at 60 FPS. |
 | `MenuRepeatHz` | `60` | Reference rate for menu repeat timing (`20`..`240`). Lower = slower repeats. |
 | `FixVehicleSuspendDelay` | `1` | Keeps the AI-car audio suspend/resume debounce at ~0.5 s at any frame rate instead of 30 rendered frames. |
-| `FixHexEditCollateral` | `1` | Restores settings the PCGamingWiki hex edit doubles by accident (Shock size, Shunt cone, drafting speeds, flare fade, dirt build-up, camera FOV settings). No effect on an unedited exe. |
+| `FixHexEditCollateral` | `1` | Restores settings the PCGamingWiki hex edit doubles by accident (Shock size, Shunt speed and cone, drafting speeds, flare fade, dirt build-up, camera FOV settings, AI top-speed estimate and a few unit conversions). No effect on an unedited exe. |
 | `FixMotionBlur` | `1` | Keeps camera motion blur at its 60 FPS strength at any frame rate. `0` = game's own behaviour. |
+| `FixDynObjCullDistance` | `1` | Cuts physical-object sounds at the intended `350 m` instead of ~`19 m` (game bug). |
+| `DynObjPoolSlots` | `32` | How many physical-object sounds (impacts, debris, power-up hits) can play at once (`8`..`128`, game: `8`). |
 | `MaxAudiblePerks` | `-1` | Maximum power-up sounds audible at once (`1`..`16`, game default `4`). `-1` leaves the game's value untouched. |
 | `FixTimerResolution` | `1` | Calls `timeBeginPeriod(1)` while the game runs to prevent 15.6 ms `Sleep` stalls on the DirectSound thread. |
 | `AudioSleepMs` | `1` | Value written to `Audio.PC.Engine.AudioSleep` (game default is `5`; range `-1`..`10`, `-1` leaves the game's value untouched). |
@@ -93,7 +97,7 @@ This produces:
 - `build\dinput8.dll` — 32-bit x86 release proxy DLL (statically linked `/MT`, zero external runtime DLL dependencies beyond Windows system DLLs).
 - `build\verify_sigs.exe` — offline byte-signature verifier.
 
-To verify all 19 hook/patch signatures against your `Blur.exe`:
+To verify all 35 hook/patch signatures against your `Blur.exe`:
 ```bat
 build\verify_sigs.exe "C:\path\to\Blur\Blur.exe"
 ```
@@ -120,7 +124,6 @@ Other builds may behave differently. Before patching, the DLL checks every spot 
 
 ## Known Issues
 
-- In a very dense pack (20 cars close together, lots of power-ups) some sounds may still drop out. That is most likely the engine's overall voice limit, which this fix does not change; the on/off clipping is what was fixed.
 - Rotating the showroom camera by hand with the right stick is too fast at high FPS (auto-spin is fine). Investigated but not fixed; see [docs/analysis.md](docs/analysis.md) section 10.
 - Thumbstick-driven menu scrolling uses a separate input path and was not changed. Report it in Issues if stick navigation still feels too fast at high FPS.
 

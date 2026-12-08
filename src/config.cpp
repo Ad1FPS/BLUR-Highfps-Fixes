@@ -64,9 +64,19 @@ const char kDefaultIni[] =
     "; Keep camera motion blur at its normal 60 FPS strength at high frame rates\r\n"
     "; (the game compares against the previous frame, which gets too close at high FPS).\r\n"
     "; 0 = game's own behaviour.\r\n"
-    "FixMotionBlur=1\r\n";
+    "FixMotionBlur=1\r\n"
+    "\r\n"
+    "; The game cuts sounds of physical objects (props, debris) about 19 m away\r\n"
+    "; instead of the intended 350 m because one distance check forgets to square\r\n"
+    "; the limit. 1 = use the intended distance.\r\n"
+    "FixDynObjCullDistance=1\r\n"
+    "\r\n"
+    "; The game keeps at most 8 physical-object sounds (impacts, debris, power-up\r\n"
+    "; hits) tracked at once and cuts the oldest when a 9th starts; in a dense pack\r\n"
+    "; that happens constantly. Number of slots to use (8 = game's own, max 128).\r\n"
+    "DynObjPoolSlots=32\r\n";
 
-AudioFixConfig g_config = { true, false, false, true, 1, true, true, true, 60, true, -1, true, true };
+AudioFixConfig g_config = { true, false, false, true, 1, true, true, true, 60, true, -1, true, true, true, 32 };
 
 char g_moduleDir[MAX_PATH] = { 0 };
 char g_iniPath[MAX_PATH * 2] = { 0 };
@@ -184,6 +194,16 @@ void Config_Load(HMODULE hSelfModule)
     }
     g_config.fixHexEditCollateral = ReadBool("FixHexEditCollateral", true);
     g_config.fixMotionBlur = ReadBool("FixMotionBlur", true);
+    g_config.fixDynObjCullDistance = ReadBool("FixDynObjCullDistance", true);
+    g_config.dynObjPoolSlots = ReadInt("DynObjPoolSlots", 32);
+    if (g_config.dynObjPoolSlots < 8)
+    {
+        g_config.dynObjPoolSlots = 8;
+    }
+    if (g_config.dynObjPoolSlots > 128)
+    {
+        g_config.dynObjPoolSlots = 128;
+    }
 }
 
 const AudioFixConfig& Config_Get()

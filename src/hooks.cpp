@@ -38,10 +38,14 @@ const uintptr_t kThunkNumWorkersVa = 0x01EF7F48u;    // thunk target used by 0x0
 const uintptr_t kThunkNumCpuMinusOneVa = 0x01EF7FE4u; // thunk target used by 0x0055F980
 const uintptr_t kVehSuspendDelayVa = 0x0124740Cu;    // Audio.MessageHandler.Vehicles.DistanceScalingSuspendDelay (value)
 const uintptr_t kMaxAudiblePerksVa = 0x01247810u;    // Audio.Subsystem.Pickups.MaxAudiblePerks (value)
+const uintptr_t kDynObjPoolVa = 0x01246A88u;         // dynamic-object sound pool (int count + 8 slots)
+const uintptr_t kDynObjFreeKeyVa = 0x00E65920u;      // float written to free dynamic-object pool slots
+const uintptr_t kDynObjCullCvarVa = 0x01246FD4u;     // Audio.MessageHandler.DynamicObjects.CullDistance (value)
 const uintptr_t kTickRateConstVa = 0x00E648B8u;   // float 60.0 (stock), changed by the PCGW hex edit
+const uintptr_t kInvTickRateConstVa = 0x00E65A2Cu; // float 1/60 (stock), changed by the PCGW hex edit
 const uint32_t kVehSuspendDelayBaseFrames = 30u;     // game default, tuned for 60 FPS
 
-const size_t kMaxPatchRecords = 32;
+const size_t kMaxPatchRecords = 96;
 const size_t kTrampolinePageSize = 4096;
 const size_t kTrampolineAlignment = 32;
 const size_t kScratchSlotCount = 64;
@@ -662,8 +666,26 @@ const CollateralCvar kCollateralCvars[] = {
 const size_t kCollateralCvarCount = sizeof(kCollateralCvars) / sizeof(kCollateralCvars[0]);
 
 float g_hexTickConst = 60.0f;
+const float g_shuntMinSpeed = 60.0f;
 bool g_collateralActive = false;
 bool g_collateralReadable[8] = {};
+
+struct CollateralOperandSite
+{
+    const PatchSignature* sig;
+    uint32_t operandOffset;
+    bool oneSixtieth;
+};
+
+const CollateralOperandSite kCollateralOperandSites[] = {
+    { &SIG_COLL_VEH_TOPSPEED, 4, false },
+    { &SIG_COLL_FALLBACK_MPH, 4, false },
+    { &SIG_COLL_RPM_ROTATION, 4, true },
+    { &SIG_COLL_TIME_DISPLAY, 4, true },
+    { &SIG_COLL_DEGREE_RAMP, 4, true },
+};
+const size_t kCollateralOperandSiteCount =
+    sizeof(kCollateralOperandSites) / sizeof(kCollateralOperandSites[0]);
 
 void Collateral_Apply(bool logChanges)
 {
@@ -711,6 +733,64 @@ void Collateral_Apply(bool logChanges)
     }
 }
 
+void Collateral_PatchShuntMinSpeed()
+{
+    const PatchSignature& signature = SIG_SHUNT_MIN_SPEED_LOAD;
+    if (!VerifySignature(signature))
+    {
+        return;
+    }
+
+    const uint32_t constantAddress = (uint32_t)(uintptr_t)&g_shuntMinSpeed;
+    uint8_t patch[4];
+    memcpy(patch, &constantAddress, sizeof(patch));
+
+    if (!ApplyPatch(signature.va + 4, patch, sizeof(patch), "Shunt min speed"))
+    {
+        return;
+    }
+
+    Telemetry_Logf("[collateral] Shunt min speed load -> 60 (0x%08X)",
+                   (unsigned)constantAddress);
+}
+
+void Collateral_PatchOperands(bool sixtyEdited, bool sixtiethEdited)
+{
+    static bool done = false;
+    if (done)
+    {
+        return;
+    }
+    done = true;
+
+    for (size_t i = 0; i < kCollateralOperandSiteCount; ++i)
+    {
+        const CollateralOperandSite& site = kCollateralOperandSites[i];
+        if (!(site.oneSixtieth ? sixtiethEdited : sixtyEdited))
+        {
+            continue;
+        }
+        if (!VerifySignature(*site.sig))
+        {
+            continue;
+        }
+
+        const uint32_t constantAddress = (uint32_t)(uintptr_t)(site.oneSixtieth
+            ? &g_oneSixtieth
+            : &g_shuntMinSpeed);
+        uint8_t patch[4];
+        memcpy(patch, &constantAddress, sizeof(patch));
+
+        if (!ApplyPatch(site.sig->va + site.operandOffset, patch, sizeof(patch), site.sig->name))
+        {
+            continue;
+        }
+
+        Telemetry_Logf("[collateral] %s -> private %s",
+                       site.sig->name, site.oneSixtieth ? "1/60" : "60");
+    }
+}
+
 void Collateral_Init()
 {
     if (!IsReadableRange((const void*)kTickRateConstVa, 4))
@@ -721,9 +801,19 @@ void Collateral_Init()
 
     memcpy(&g_hexTickConst, (const void*)kTickRateConstVa, sizeof(g_hexTickConst));
 
+    bool sixtiethEdited = false;
+    if (IsReadableRange((const void*)kInvTickRateConstVa, 4))
+    {
+        sixtiethEdited = (LoadF32(kInvTickRateConstVa) != (1.0f / 60.0f));
+    }
+
     if (g_hexTickConst == 60.0f)
     {
         Telemetry_Logf("[collateral] stock exe (tick constant 60), nothing to restore");
+        if (Config_Get().fixHexEditCollateral)
+        {
+            Collateral_PatchOperands(false, sixtiethEdited);
+        }
         return;
     }
 
@@ -731,11 +821,22 @@ void Collateral_Init()
     {
         Telemetry_Logf("[collateral] unexpected tick constant %.3f, skipping",
                        (double)g_hexTickConst);
+        if (Config_Get().fixHexEditCollateral)
+        {
+            Collateral_PatchOperands(false, sixtiethEdited);
+        }
         return;
     }
 
     Telemetry_Logf("[collateral] hex-edited tick constant %.3f detected",
                    (double)g_hexTickConst);
+
+    const AudioFixConfig& config = Config_Get();
+    if (config.fixHexEditCollateral)
+    {
+        Collateral_PatchShuntMinSpeed();
+        Collateral_PatchOperands(true, sixtiethEdited);
+    }
 
     for (size_t i = 0; i < kCollateralCvarCount; ++i)
     {
@@ -743,7 +844,6 @@ void Collateral_Init()
             IsReadableRange((const void*)(kCollateralCvars[i].object + 0x24u), 8);
     }
 
-    const AudioFixConfig& config = Config_Get();
     g_collateralActive = config.fixHexEditCollateral;
     Collateral_Apply(true);
 }
@@ -760,13 +860,19 @@ extern bool g_mbLockInitialized;
 bool MotionBlur_GetGamePrev(void* cam, float outPos[3]);
 void MotionBlur_LogTick();
 
+// Implemented in section 14 (dense-pack probes and object cull fix) below.
+void DensePack_LogTick();
+void DynObjCull_Update();
+
 // Smoothed rendered-frame duration.
 double g_avgFrameSec = 1.0 / 60.0;
 
 void PerFrameAudioFixes()
 {
     Collateral_Apply(false);
+    DynObjCull_Update();
     MotionBlur_LogTick();
+    DensePack_LogTick();
 
     static LONGLONG lastQpc = 0;
     static bool readabilityChecked = false;
@@ -1735,6 +1841,393 @@ bool __fastcall Hook_InputIsRepeat(void* device, void* /*edx*/, uint32_t idx, ui
     return first <= cur;
 }
 
+// ---------------------------------------------------------------------------
+// 14. Dense-pack sound probes and object cull fix.
+// ---------------------------------------------------------------------------
+volatile LONG g_doAllocCalls = 0;
+volatile LONG g_doAllocSteals = 0;
+volatile LONG g_doAllocNull = 0;
+volatile LONG g_doPoolMax = 0;
+volatile LONG g_doCullSuspends = 0;
+volatile LONG g_pickupOverflowSuspends = 0;
+volatile LONG g_voiceListMax = 0;
+volatile LONG g_voiceListSum = 0;
+volatile LONG g_voiceListBlocks = 0;
+
+// Enlarged replacement pool. When DynObjPoolSlots is left at 8 none of this is
+// installed and g_dynPoolActive keeps pointing at the game's own pool.
+static const int kDynObjMaxSlots = 128;
+static const size_t kDynObjSlotSize = 0x1Cu;
+
+static __declspec(align(4)) uint8_t g_dynPoolBuffer[4 + kDynObjMaxSlots * kDynObjSlotSize];
+int g_dynPoolSlots = 8;
+uint8_t* g_dynPoolActive = (uint8_t*)0x01246A88;
+float g_dynPoolFreeKey = 0.0f;
+
+uint8_t* DynPoolSlot(int i)
+{
+    return g_dynPoolActive + 4 + (size_t)i * kDynObjSlotSize;
+}
+
+void DynPoolSlotSetFree(uint8_t* slot)
+{
+    memset(slot, 0, kDynObjSlotSize);
+    *reinterpret_cast<float*>(slot + 0x0C) = g_dynPoolFreeKey;
+}
+
+// Replacement for Pool_Find (0x00C78D60): the incoming ecx is ignored so every
+// caller operates on the active pool, which is our enlarged buffer.
+void* __fastcall Hook_PoolFind(void* /*pool*/, void* /*edx*/, const void* key)
+{
+    const uint8_t* keyBytes = reinterpret_cast<const uint8_t*>(key);
+    const uint32_t keyA = *reinterpret_cast<const uint32_t*>(keyBytes);
+    const uint16_t keyB = *reinterpret_cast<const uint16_t*>(keyBytes + 4);
+
+    for (int i = 0; i < g_dynPoolSlots; ++i)
+    {
+        uint8_t* slot = DynPoolSlot(i);
+        const uint32_t slotA = *reinterpret_cast<const uint32_t*>(slot + 0x04);
+        const uint16_t slotB = *reinterpret_cast<const uint16_t*>(slot + 0x08);
+        if (slotA == keyA && slotB == keyB)
+        {
+            return slot;
+        }
+    }
+    return nullptr;
+}
+
+// Replacement for Pool_Alloc (0x00C78DB0): first free slot, otherwise steal the
+// busy slot with the smallest start time that is strictly below the free key.
+void* __fastcall Hook_PoolAlloc(void* /*pool*/, void* /*edx*/)
+{
+    for (int i = 0; i < g_dynPoolSlots; ++i)
+    {
+        uint8_t* slot = DynPoolSlot(i);
+        if (*reinterpret_cast<uint32_t*>(slot + 0x04) == 0)
+        {
+            *reinterpret_cast<int*>(g_dynPoolActive) += 1;
+            return slot;
+        }
+    }
+
+    int victim = -1;
+    float victimStart = 0.0f;
+    for (int i = 0; i < g_dynPoolSlots; ++i)
+    {
+        uint8_t* slot = DynPoolSlot(i);
+        const float startTime = *reinterpret_cast<float*>(slot + 0x0C);
+        if (startTime < g_dynPoolFreeKey && (victim < 0 || startTime < victimStart))
+        {
+            victim = i;
+            victimStart = startTime;
+        }
+    }
+
+    return (victim >= 0) ? DynPoolSlot(victim) : nullptr;
+}
+
+// Replacement for Pool_Free (0x00C78ED0).
+void __fastcall Hook_PoolFree(void* /*pool*/, void* /*edx*/, const void* key)
+{
+    uint8_t* slot = reinterpret_cast<uint8_t*>(Hook_PoolFind(g_dynPoolActive, nullptr, key));
+    if (slot != nullptr)
+    {
+        DynPoolSlotSetFree(slot);
+        *reinterpret_cast<int*>(g_dynPoolActive) -= 1;
+    }
+}
+
+bool InstallDynObjPoolEnlarge(int slots)
+{
+    if (slots <= 8)
+    {
+        return false;
+    }
+
+    if (!VerifySignature(SIG_DYNOBJ_POOL_FIND) ||
+        !VerifySignature(SIG_DYNOBJ_POOL_ALLOC) ||
+        !VerifySignature(SIG_DYNOBJ_POOL_FREE) ||
+        !VerifySignature(SIG_DYNOBJ_POOL_LOOP_START) ||
+        !VerifySignature(SIG_DYNOBJ_POOL_LOOP_END))
+    {
+        Telemetry_Logf("[patch] DynObj sound pool: signature verification failed, nothing installed");
+        return false;
+    }
+
+    if (!IsReadableRange((const void*)kDynObjFreeKeyVa, sizeof(float)))
+    {
+        Telemetry_Logf("[patch] DynObj sound pool: free key at 0x%08X is not readable",
+                       (unsigned)kDynObjFreeKeyVa);
+        return false;
+    }
+
+    g_dynPoolFreeKey = LoadF32(kDynObjFreeKeyVa);
+    *reinterpret_cast<int*>(g_dynPoolBuffer) = 0;
+    for (int i = 0; i < slots; ++i)
+    {
+        DynPoolSlotSetFree(g_dynPoolBuffer + 4 + (size_t)i * kDynObjSlotSize);
+    }
+
+    const uint32_t loopStart =
+        (uint32_t)(uintptr_t)(g_dynPoolBuffer + 8);
+    const uint32_t loopEnd =
+        (uint32_t)(uintptr_t)(g_dynPoolBuffer + 8 + (size_t)slots * kDynObjSlotSize);
+    uint8_t patch[4];
+    memcpy(patch, &loopStart, sizeof(patch));
+    if (!ApplyPatch(SIG_DYNOBJ_POOL_LOOP_START.va + 1, patch, sizeof(patch),
+                    "DynObj pool loop start"))
+    {
+        return false;
+    }
+    memcpy(patch, &loopEnd, sizeof(patch));
+    if (!ApplyPatch(SIG_DYNOBJ_POOL_LOOP_END.va + 2, patch, sizeof(patch),
+                    "DynObj pool loop end"))
+    {
+        return false;
+    }
+
+    g_dynPoolSlots = slots;
+    g_dynPoolActive = g_dynPoolBuffer;
+
+    void* dummyOriginal = nullptr;
+    const bool findHooked = InstallEntryHook(SIG_DYNOBJ_POOL_FIND, 6,
+                                             (uintptr_t)&Hook_PoolFind,
+                                             &dummyOriginal, "DynObj pool find");
+    const bool allocHooked = InstallEntryHook(SIG_DYNOBJ_POOL_ALLOC, 6,
+                                              (uintptr_t)&Hook_PoolAlloc,
+                                              &dummyOriginal, "DynObj pool alloc");
+    const bool freeHooked = InstallEntryHook(SIG_DYNOBJ_POOL_FREE, 5,
+                                             (uintptr_t)&Hook_PoolFree,
+                                             &dummyOriginal, "DynObj pool free");
+    if (!findHooked || !allocHooked || !freeHooked)
+    {
+        Telemetry_Logf("[patch] DynObj sound pool: %d of 3 entry hooks failed",
+                       (findHooked ? 0 : 1) + (allocHooked ? 0 : 1) + (freeHooked ? 0 : 1));
+    }
+
+    Telemetry_Logf("[patch] DynObj sound pool: %d slots at 0x%08X (game: 8)",
+                   slots, (unsigned)(uintptr_t)g_dynPoolBuffer);
+    return true;
+}
+
+typedef void* (__thiscall *FnDynObjAlloc)(void*);
+FnDynObjAlloc g_origDynObjAlloc = nullptr;
+
+void* __fastcall Hook_DynObjAlloc(void* pool, void* /*edx*/)
+{
+    // The game's counter at slot 0 is only a statistic and can drift negative,
+    // so derive occupancy from the active pool's slots themselves. A slot is
+    // busy when the dword at slot+4 (pool + 8 + i*0x1C) is non-zero.
+    const bool poolReadable =
+        IsReadableRange(g_dynPoolActive, 4u + (size_t)g_dynPoolSlots * 0x1Cu);
+    const auto countBusySlots = [](bool readable) -> int
+    {
+        if (!readable)
+        {
+            return -1;
+        }
+
+        const uint8_t* base = g_dynPoolActive;
+        int busy = 0;
+        for (int i = 0; i < g_dynPoolSlots; ++i)
+        {
+            const uint32_t state =
+                *reinterpret_cast<const volatile uint32_t*>(base + 8u + (size_t)i * 0x1Cu);
+            if (state != 0)
+            {
+                ++busy;
+            }
+        }
+        return busy;
+    };
+
+    const int busyBefore = countBusySlots(poolReadable);
+
+    void* result = (g_origDynObjAlloc != nullptr) ? g_origDynObjAlloc(pool) : nullptr;
+
+    InterlockedIncrement(&g_doAllocCalls);
+    if (result == nullptr)
+    {
+        InterlockedIncrement(&g_doAllocNull);
+    }
+    else if (busyBefore == g_dynPoolSlots)
+    {
+        InterlockedIncrement(&g_doAllocSteals);
+    }
+
+    const int busyAfter = countBusySlots(poolReadable);
+    if (busyAfter >= 0)
+    {
+        Telemetry_UpdateMax(&g_doPoolMax, (LONG)busyAfter);
+    }
+
+    return result;
+}
+
+typedef bool (__thiscall *FnSuspendEntity)(void*, void*);
+FnSuspendEntity g_origDynObjCullSuspend = nullptr;
+FnSuspendEntity g_origPickupOverflowSuspend = nullptr;
+
+bool __fastcall Hook_DynObjCullSuspend(void* sys, void* /*edx*/, void* handle)
+{
+    InterlockedIncrement(&g_doCullSuspends);
+    return (g_origDynObjCullSuspend != nullptr)
+               ? g_origDynObjCullSuspend(sys, handle)
+               : false;
+}
+
+bool __fastcall Hook_PickupOverflowSuspend(void* sys, void* /*edx*/, void* handle)
+{
+    InterlockedIncrement(&g_pickupOverflowSuspends);
+    return (g_origPickupOverflowSuspend != nullptr)
+               ? g_origPickupOverflowSuspend(sys, handle)
+               : false;
+}
+
+typedef void (__thiscall *FnVoiceListRender)(void*);
+FnVoiceListRender g_origVoiceListRender = nullptr;
+
+void __fastcall Hook_VoiceListRender(void* list, void* /*edx*/)
+{
+    LONG n = 0;
+    if (list != nullptr &&
+        IsReadableRange(reinterpret_cast<uint8_t*>(list) + 0x0C, sizeof(void*)))
+    {
+        void* voice = *reinterpret_cast<void* volatile*>(
+            reinterpret_cast<uint8_t*>(list) + 0x0C);
+        while (voice != nullptr && n < 100000)
+        {
+            ++n;
+            if (!IsReadableRange(reinterpret_cast<uint8_t*>(voice) + 0x44, sizeof(void*)))
+            {
+                break;
+            }
+            voice = *reinterpret_cast<void* volatile*>(
+                reinterpret_cast<uint8_t*>(voice) + 0x44);
+        }
+    }
+
+    Telemetry_UpdateMax(&g_voiceListMax, n);
+    InterlockedExchangeAdd(&g_voiceListSum, n);
+    InterlockedIncrement(&g_voiceListBlocks);
+
+    if (g_origVoiceListRender != nullptr)
+    {
+        g_origVoiceListRender(list);
+    }
+}
+
+void DensePack_LogTick()
+{
+    if (!Config_Get().logTelemetry || g_qpcFrequency <= 0)
+    {
+        return;
+    }
+
+    static LONGLONG lastLogQpc = 0;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (lastLogQpc != 0 && now.QuadPart - lastLogQpc < g_qpcFrequency * 2)
+    {
+        return;
+    }
+    lastLogQpc = now.QuadPart;
+
+    const LONG doAlloc = InterlockedExchange(&g_doAllocCalls, 0);
+    const LONG steals = InterlockedExchange(&g_doAllocSteals, 0);
+    const LONG nullAllocs = InterlockedExchange(&g_doAllocNull, 0);
+    const LONG poolMax = InterlockedExchange(&g_doPoolMax, 0);
+    const LONG doCull = InterlockedExchange(&g_doCullSuspends, 0);
+    const LONG pickupMute = InterlockedExchange(&g_pickupOverflowSuspends, 0);
+    const LONG voicesMax = InterlockedExchange(&g_voiceListMax, 0);
+    const LONG voicesSum = InterlockedExchange(&g_voiceListSum, 0);
+    const LONG voicesBlocks = InterlockedExchange(&g_voiceListBlocks, 0);
+
+    if (doAlloc == 0 && steals == 0 && nullAllocs == 0 && poolMax == 0 &&
+        doCull == 0 && pickupMute == 0 && voicesMax == 0 && voicesSum == 0 &&
+        voicesBlocks == 0)
+    {
+        return;
+    }
+
+    const double voicesAvg = (voicesBlocks > 0)
+                                 ? (double)voicesSum / (double)voicesBlocks
+                                 : 0.0;
+
+    const bool poolNowReadable = IsReadableRange(g_dynPoolActive, sizeof(int));
+    const int poolNow = poolNowReadable ? *reinterpret_cast<volatile int*>(g_dynPoolActive) : 0;
+
+    if (poolNowReadable)
+    {
+        Telemetry_Logf("[dense] doAlloc=%ld steals=%ld null=%ld poolMax=%ld doCull=%ld "
+                       "pickupMute=%ld voices max=%ld avg=%.1f slots=%d statNow=%d",
+                       doAlloc, steals, nullAllocs, poolMax, doCull, pickupMute,
+                       voicesMax, voicesAvg, g_dynPoolSlots, poolNow);
+    }
+    else
+    {
+        Telemetry_Logf("[dense] doAlloc=%ld steals=%ld null=%ld poolMax=%ld doCull=%ld "
+                       "pickupMute=%ld voices max=%ld avg=%.1f slots=%d",
+                       doAlloc, steals, nullAllocs, poolMax, doCull, pickupMute,
+                       voicesMax, voicesAvg, g_dynPoolSlots);
+    }
+}
+
+// The dynamic-object update path compares the squared listener distance against
+// the raw CullDistance CVar, which cuts objects at sqrt(350) ~= 19 m instead of
+// 350 m. Redirect the compare's absolute memory operand to our squared float.
+float g_dynObjCullSq = 350.0f * 350.0f;
+bool g_dynObjCullFixActive = false;
+
+bool InstallDynObjCullDistancePatch()
+{
+    const PatchSignature& signature = SIG_DYNOBJ_CULL_COMPARE;
+    if (!VerifySignature(signature))
+    {
+        return false;
+    }
+
+    const uint32_t squaredAddress = (uint32_t)(uintptr_t)&g_dynObjCullSq;
+    uint8_t patch[4];
+    memcpy(patch, &squaredAddress, sizeof(patch));
+
+    if (!ApplyPatch(signature.va + 3, patch, sizeof(patch), "DynObj cull distance"))
+    {
+        return false;
+    }
+
+    g_dynObjCullFixActive = true;
+    Telemetry_Logf("[patch] DynObj cull compare -> squared CullDistance (0x%08X)",
+                   (unsigned)squaredAddress);
+    return true;
+}
+
+void DynObjCull_Update()
+{
+    if (!g_dynObjCullFixActive)
+    {
+        return;
+    }
+
+    static bool readabilityChecked = false;
+    static bool cvarReadable = false;
+    if (!readabilityChecked)
+    {
+        readabilityChecked = true;
+        cvarReadable = IsReadableRange((const void*)kDynObjCullCvarVa, sizeof(float));
+    }
+    if (!cvarReadable)
+    {
+        return;
+    }
+
+    const float cullDistance = *reinterpret_cast<volatile float*>(kDynObjCullCvarVa);
+    if (_finite(cullDistance) && cullDistance >= 0.0f)
+    {
+        g_dynObjCullSq = cullDistance * cullDistance;
+    }
+}
+
 bool g_hooksInstalled = false;
 
 void Hooks_InstallAll()
@@ -1765,6 +2258,15 @@ void Hooks_InstallAll()
         g_qpcFrequency = frequency.QuadPart;
     }
 
+    if (config.logTelemetry)
+    {
+        Telemetry_Logf("[sig] verifying %u signatures", (unsigned)kAllSignaturesCount);
+        for (size_t i = 0; i < kAllSignaturesCount; ++i)
+        {
+            VerifySignature(kAllSignatures[i]);
+        }
+    }
+
     if (config.fixHexEditCollateral)
     {
         Collateral_Init();
@@ -1773,15 +2275,6 @@ void Hooks_InstallAll()
     if (config.fixMotionBlur)
     {
         MotionBlur_Init();
-    }
-
-    if (config.logTelemetry)
-    {
-        Telemetry_Logf("[sig] verifying %u signatures", (unsigned)kAllSignaturesCount);
-        for (size_t i = 0; i < kAllSignaturesCount; ++i)
-        {
-            VerifySignature(kAllSignatures[i]);
-        }
     }
 
     if (config.fixTimerResolution)
@@ -1813,6 +2306,30 @@ void Hooks_InstallAll()
         InstallAudioClockFloatPatch();
     }
 
+    if (config.fixDynObjCullDistance)
+    {
+        InstallDynObjCullDistancePatch();
+    }
+
+    if (config.dynObjPoolSlots > 8)
+    {
+        InstallDynObjPoolEnlarge(config.dynObjPoolSlots);
+    }
+
+    if (config.logTelemetry)
+    {
+        InstallCallSiteHook(SIG_DYNOBJ_ALLOC_CALL, (uintptr_t)&Hook_DynObjAlloc,
+                            (void**)&g_origDynObjAlloc, "DynObj pool alloc call");
+        InstallCallSiteHook(SIG_DYNOBJ_CULL_SUSPEND_CALL, (uintptr_t)&Hook_DynObjCullSuspend,
+                            (void**)&g_origDynObjCullSuspend, "DynObj cull suspend call");
+        InstallCallSiteHook(SIG_PICKUP_OVERFLOW_SUSPEND_CALL,
+                            (uintptr_t)&Hook_PickupOverflowSuspend,
+                            (void**)&g_origPickupOverflowSuspend,
+                            "Pickup overflow suspend call");
+        InstallEntryHook(SIG_VOICELIST_RENDER, 8, (uintptr_t)&Hook_VoiceListRender,
+                         (void**)&g_origVoiceListRender, "VoiceList render");
+    }
+
     InitializeCriticalSection(&g_repeatLock);
     g_repeatLockInitialized = true;
     if (config.fixMenuRepeat)
@@ -1840,7 +2357,7 @@ void Hooks_InstallAll()
     }
 
     if (config.logTelemetry || config.fixVehicleSuspendDelay || config.maxAudiblePerks >= 1 ||
-        config.fixHexEditCollateral || config.fixMotionBlur)
+        config.fixHexEditCollateral || config.fixMotionBlur || config.fixDynObjCullDistance)
     {
         InstallEntryHook(SIG_AUDIOMANAGER_UPDATE, 7, (uintptr_t)&Hook_AudioManagerUpdate,
                          (void**)&g_origAudioManagerUpdate, "AudioManager::Update");

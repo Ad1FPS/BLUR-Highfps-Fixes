@@ -506,7 +506,8 @@ void Telemetry_Init(const char* dir, bool enabled)
                    "AudioSleepMs=%d FixAudioClockFloat=%d "
                    "FixCameraVelocity=%d FixMenuRepeat=%d MenuRepeatHz=%d "
                    "FixVehicleSuspendDelay=%d MaxAudiblePerks=%d "
-                   "FixHexEditCollateral=%d FixMotionBlur=%d",
+                   "FixHexEditCollateral=%d FixMotionBlur=%d FixDynObjCullDistance=%d "
+                   "DynObjPoolSlots=%d",
                    config.enabled ? 1 : 0,
                    config.logTelemetry ? 1 : 0,
                    config.fixScratchBuffer ? 1 : 0,
@@ -519,7 +520,9 @@ void Telemetry_Init(const char* dir, bool enabled)
                    config.fixVehicleSuspendDelay ? 1 : 0,
                    config.maxAudiblePerks,
                    config.fixHexEditCollateral ? 1 : 0,
-                   config.fixMotionBlur ? 1 : 0);
+                   config.fixMotionBlur ? 1 : 0,
+                   config.fixDynObjCullDistance ? 1 : 0,
+                   config.dynObjPoolSlots);
     Telemetry_Logf("note: AudioSleepMs=-1 leaves the game's own CVar value untouched");
 
     g_logThread = CreateThread(nullptr, 0, TelemetryThreadProc, nullptr, 0, nullptr);
