@@ -1,0 +1,14 @@
+build/
+out/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.log
+ghidra_proj/
+*.rep/
+*.gpr
+__pycache__/
+*.pyc
+.agent/

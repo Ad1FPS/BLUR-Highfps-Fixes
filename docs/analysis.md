@@ -1,0 +1,101 @@
+# Blur (2010 PC, Patch 1.2) Audio Engine & High-FPS Bug Analysis
+
+## 1. Binary & Hex-Edit Verification
+- **Executable:** `Blur.exe` (32-bit x86 PE, `ImageBase = 0x00400000`, unpacked `.text` `0x00401000..0x00E52873`, `.rdata` `0x00E53000..0x00F6B0D4`, `.data` `0x00F6C000..0x01258CF0`).
+- **Hex edit confirmed (120 FPS):**
+  - `1/60` (`89 88 88 3C`) -> `1/120` (`89 88 08 3C`) at file offsets `0x00A64E2C` (`VA 0x00E65A2C`, 26 `.text` xrefs), `0x00A67080` (`VA 0x00E67C80`, 2 xrefs), `0x00CD9370` (`VA 0x010D9F70`, 1 xref).
+  - `60.0` (`00 00 70 42`) -> `120.0` (`00 00 F0 42`) at `0x00A63CB8` (`VA 0x00E648B8`, 49 `.text` xrefs), plus two unreferenced occurrences in `.8thSin` (`0x01A5BD57`, `0x01A8148F`).
+- **Collateral `.rdata` float-pool damage:**
+  - `0x00570860` (`mulss xmm0, dword ptr [0x00E65A2C]`): Audio clock/tempo node divides BPM by 60 (`* 1/60`) — hex-editing `0x00E65A2C` halves its rate.
+  - `0x00E37E05`, `0x00E39CC2`, `0x00E39EA2`: `Perks.Shock.*` defaults load `60.0` from `0x00E648B8`, explaining PCGamingWiki's Shock power-up range bug.
+
+## 2. Audio Engine Architecture
+`Blur.exe` uses Bizarre Creations' custom DSP graph engine (`Mercury\Library\Audio`, `XtAudio.cpp`) outputting via **DirectSound (`DSOUND.dll`)**, with 209 internal `Audio.*` debug/config CVars preserved in `.rdata`.
+
+### End-to-End Pipeline
+1. **Main Game Thread (`C_GameAudioLayer::0x00C90A60`):**
+   - Calls `AudioManager::Update` (`0x0053A150`) every game frame (60 Hz at 60 FPS; **120 Hz at 120 FPS**).
+   - Iterates 11 subsystems (Vehicles, Wheels, Collisions, Pickups, Music, UI, Dialogue, DynamicObjects, Camera, System, etc.), each pushing audio parameter updates and triggers into the 512 KB lock-guarded command queue (`AudioSystem + 0x29b28`) via `CmdQueue::Push` (`0x00554210`).
+   - Calls `AudioSystem::Update` (`0x0054BE20`) to drain the 128 KB audio-to-game reply queue (`+0x29be0`).
+2. **Audio Render Thread (`Renderer::Thread 0x00560000`, `THREAD_PRIORITY_TIME_CRITICAL`):**
+   - Produces fixed **128-sample** blocks at the configured sample rate (`187.5 Hz` at 24 kHz Low, `281.25 Hz` at 36 kHz Medium, `375.0 Hz` at 48 kHz High).
+   - Calls `AudioSystem::Render` (`0x0054E770`): acquires `m_mutex` (`+0x29c98`), drains `m_cmdQueue` (`0x00550DC0`), updates file streamer (`0x00554F80`), and executes all active DSP graphs via `AudioGraphRunner::ProcessAll` (`0x0054DB60`).
+   - `AudioGraphRunner::ProcessAll` dispatches audio graph work onto the engine's **shared worker thread pool** (`0x0114021C` -> `0x0056D6D0` -> `0x00506CB0`) and waits for completion.
+   - Copies the 4 rendered mix busses (1ch mono, 2ch stereo x2, 6ch surround) into the Renderer ring buffer, increments `writeCursor` (`[ebx+0x44]`), and spin-yields (`SwitchToThread`) while the ring buffer is full.
+3. **PC DirectSound Output Thread (`0x00547630`, `THREAD_PRIORITY_TIME_CRITICAL`):**
+   - Calls `PC Mixer` (`0x00547250`) -> `RingBufDequeue` (`0x0055F980`). If the ring buffer is empty, calls `Sleep(1)`.
+   - Mixes the 4 busses, clamps to `[-1, 1]`, converts float -> PCM16 (`0x00547500`), and calls `DirectSound Write` (`0x00546D00`) with `128 * channels * (bits/8)` bytes.
+   - DirectSound circular buffer size (`0x00546A90`): `NumberOfBuffers * 256 * channels * (bits/8)` where `NumberOfBuffers = sampleRate / 1500` (`16` at 24 kHz, `24` at 36 kHz, `32` at 48 kHz; always ~170.7 ms).
+4. **Audio Quality Preset (`0x00C8C6B0`):**
+   - `Audio.System.AudioDetailLevel` / in-game Quality dropdown maps strictly to sample rate:
+     - **Low (0):** `24000 Hz` (`0x5DC0`)
+     - **Medium (1):** `36000 Hz` (`0x8CA0`)
+     - **High (2):** `48000 Hz` (`0xBB80`)
+   - Calls `SetAudioSampleRate` (`0x00535AB0` -> `0x0053AAD0` -> `0x00547910`).
+
+## 3. Concrete Bugs & Root-Cause Candidates Identified
+
+### Finding A (High Severity): Hardcoded 7-Thread Audio Scratch Buffer Limit (`0x00563210` / `0x0054C267`)
+- `AudioGraphRunner::Init` (`0x0054C267`) allocates exactly **7** scratch buffers (`7 * 64 KB`, stored in `g_scratchPool 0x0113FBD0`, `g_scratchSize 0x0113FBCC`).
+- `AudioGraph::Process` (`0x00563210`), executed concurrently by worker threads processing engine/SFX audio graphs, indexes `g_scratchPool` by `GetWorkerThreadIndex()` (`0x005112C0`):
+  ```c
+  int tid = GetWorkerThreadIndex();
+  void* scratch = (tid < 7) ? (g_scratchPool + tid * g_scratchSize) : g_scratchPool;
+  ```
+- Meanwhile, `0x00506A44` calls `GetSystemInfo()` and sets `g_numCpuMinus1` (`0x01136520`) = `dwNumberOfProcessors - 1` (**15** on this 16-thread CPU).
+- Any worker thread with `threadIdx >= 7` falls back to `g_scratchPool[0]`, **concurrently clobbering Thread 0's DSP mixing scratch buffer** while processing engine/SFX graphs — causing severe distortion and audio cutting in and out on game-generated audio graphs while simple streaming playback is less affected, and worsening at higher sample rates (375 blocks/sec at 48 kHz) and higher FPS (more concurrent job-pool scheduling).
+
+### Finding B (High Severity): `UpdateAudioTimingGlobals` (`0x0053F6D0`) Leaves DSP Sample Rate Globals Stuck at 24 kHz
+- `0x0053F6D0(uint32 newSampleRate)` computes `g_sampleRateRatio` (`0x01028C3C`) = `g_baseSampleRate / newSampleRate` (`24000 / 48000 = 0.5`), keeping wave playback pitch correct at 48 kHz.
+- However, it writes `eax = [0x01028C38]` (`24000`, never updated anywhere in `.text`) instead of `newSampleRate` into `g_sampleRate` (`0x0113F7AC`), `g_sampleRateF` (`0x0113F7B0`), `g_halfSampleRate` (`0x0113F7B4`), and `g_invSampleRate` (`0x0113F7B8`), which are read by **95 DSP filter, reverb, envelope, LFO, and timing sites**.
+- Because `0x00547910` (`SetSampleRate_PC`) jumps through an `.8thSin` runtime pointer (`[0x01EF7F48]`), runtime telemetry is needed to verify whether `0x00547910` updates `0x01028C38` or leaves `0x0113F7AC` stuck at 24000 Hz on Medium/High presets.
+
+### Finding C (Medium-High Severity): DirectSound Write Hazard & Windows Timer Resolution (`0x00546D00`, `0x005472CE`)
+- `Blur.exe` does not import `winmm.dll` (`timeBeginPeriod(1)`). On modern Windows (default 15.6 ms timer tick), `Sleep(1)` on ring-buffer underrun (`0x005472D9`) and `Sleep(AudioSleep = 5)` in `DirectSound Write` (`0x00546DD2`) can stall for ~15.6 ms per call — nearly 6 audio blocks at 48 kHz.
+- `DirectSound Write` (`0x00546D83..0x00546E13`) only checks `playCursor`, never `writeCursor`. If `ourWritePos` (`[esi+0x9c]`) ever falls behind `writeCursor` during a stall or format change, writes can land inside the `[playCursor..writeCursor]` DMA hazard window, producing sustained crackling until resynced.
+
+### Finding D (Medium Severity): Command Queue Drops / Shared JobQueue Starvation at 120 FPS + 48 kHz
+- `CmdQueue::Push` (`0x00554210`) silently returns `false` (dropping audio updates) if the 512 KB queue fills.
+- At 120 FPS + 48 kHz, the Audio Render Thread (`0x0054E770`) runs at 375 Hz while sharing the engine worker pool (`0x00506CB0`) with 2x game/render/physics workload. Any stall causes `RingBufDequeue` (`0x0055F980`) underruns.
+
+### Finding E (Low-Medium Severity): Hex-Edit Collateral & Frame-Counted Suspend Delays
+- `0x00570860` uses the hex-edited `1/60 -> 1/120` constant (`0x00E65A2C`) in an audio clock/tempo node.
+- `VehicleAudio` (`0x00C7F4D8..0x00C7F580`) counts `DistanceScalingSuspendDelay` in raw game frames (halved duration at 120 FPS).
+
+## 4. Opaque Runtime Thunks (`.8thSin`)
+Eight audio-related functions redirect via `[0x01EFxxxx]` pointers initialized at runtime:
+`0x00547910` (`SetSampleRate_PC`), `0x00547800` (`DirectSound startup`), `0x0055F980` (`RingBufDequeue`), `0x0055F720` (`Renderer::Init`), `0x0053F760` (`CreateRenderer`), `0x00563F20` (`AudioGraph::BatchDispatch`), `0x00550DE0` (`CmdQueue::Init`), and `0x004A73A0` (`VehicleAudioDeferredUpdate`).
+The proxy DLL hooks only clean `.text` sites and verifies exact byte signatures before patching.
+
+## 5. Final Root Cause & Runtime Verification (Rounds 1–4)
+
+### 5.1 True Primary Root Cause: 0-Tick `Camera::GetVelocity` Doppler Pitch Oscillation
+Live telemetry from Round 1 ruled out Findings A, B, and D as the cause of the broken engine audio:
+- **Worker scratch pool (Finding A):** `Blur.exe` caps its worker pool at `workers=6` (`tidMax=6`, `ge7/s=0`), so scratch slot collisions never triggered on this system (the optional 64-slot pool, `FixScratchBuffer`, is therefore off by default).
+- **Sample-rate globals (Finding B):** `SetAudioSampleRate(48000)` intentionally keeps `gSR=24000` and sets `g_sampleRateRatio` (`0x01028C3C`) = `0.500000`, which the resampler loops (`0x541F94..0x5439DD`) multiply by. No sample-rate fix is needed (an experimental `FixTimingGlobals` option was removed before release).
+- **Command queue & ring buffer (Finding D):** Even at 170–280 FPS and 48 kHz (`375` blocks/sec), telemetry recorded `drop/s=0`, `under/s=0`, `wave/s=0`, and `maxblk=448us` (well under the `2667us` block budget).
+
+However, telemetry showed `upd/s=175..285` while the engine sound warbled continuously up and down in pitch ("artificial / computer-like"). Disassembling the main game loop and camera/Doppler pipeline revealed the exact bug:
+
+1. **Fixed-timestep accumulator without a render cap (`0x00422610`):**
+   - Computes `numTicks = (int)(accum * tickRate + 0.5f)` (`tickRate = 60.0` stock, `120.0` with the PCGW hex edit at `0x00E648B8`).
+   - Whenever render FPS exceeds `tickRate` (any >60 FPS on stock, or 170–280 FPS with the 120 Hz hex edit — and even near-cap frame jitter), 35–75% of render frames execute with `numTicks == 0`.
+2. **Zero-dt camera overwrite (`0x00422841` -> `CameraManager::Update 0x004096C0` -> `Camera::BeginUpdate 0x00589D00`):**
+   - `0x00422841` passes `dt = numTicks * tickDt = 0.0f` to `CameraManager::Update`.
+   - `Camera::BeginUpdate` unconditionally overwrites `camera->dt` (`[ecx+0x9C]`) with `0.0f` and sets `camera->pos_prev = camera->pos_now`.
+3. **Zero `ListenerVelocity` on 0-tick frames (`Camera::GetVelocity 0x005894B0`):**
+   - All 26 audio systems call `Camera::GetVelocity(Vec3* out)` to fetch `ListenerVelocity`.
+   - `Camera::GetVelocity` checks `if (camera->dt > 1e-5f)` (`[0x00E646C0]`); on every 0-tick frame it returns `(0, 0, 0)` while the player's car velocity is still ~50–70 m/s.
+4. **High-frequency Doppler FM warble (`DopplerShift 0x00573580`):**
+   - Because `ListenerVelocity` alternates between `~60 m/s` and `0 m/s` at ~80–100 Hz while `SourceVelocity` stays `~60 m/s`, `DopplerShift` frequency-modulates engine pitch by roughly ±3 semitones every other frame, producing the characteristic robotic/warbling engine distortion.
+   - Non-positional music playback does not pass through `DopplerShift`, explaining why music remained unaffected.
+
+### 5.2 The Fix & Verified 48 kHz Telemetry
+- **`FixCameraVelocity=1` (`0x005894B0`):** Hooks `Camera::GetVelocity` with a thread-safe 16-slot per-camera velocity cache. When `camera->dt > 1e-5f`, the computed velocity and `GetTickCount()` timestamp are cached; when `camera->dt <= 1e-5f`, the cached velocity is returned as long as it is `< 150 ms` old (so pausing the game cleanly decays velocity back to zero).
+- **Write-cursor resync (lesson learned in Round 2, removed before release):** Advancing `self->writePos` (`self+0x9C`) inside `DirectSound::Write` broke Blur's circular-buffer pacing loop, making it think `playCursor` had wrapped and blast 937–2008 blocks/sec (~5x audio speedup + crackling). That experimental `FixDirectSoundWrite` option was removed; `FixTimerResolution=1` (`timeBeginPeriod(1)`) and `AudioSleepMs=1` keeps DirectSound completely clean with zero hazards.
+- **High (48 kHz) Audio Quality Preset:** Low (`24000 Hz`) exhibits audible 12 kHz Nyquist aliasing/hissing. Switching to **High (`48000 Hz`)** with `FixCameraVelocity=1`, `FixTimerResolution=1`, `AudioSleepMs=1`, and `FixAudioClockFloat=1` produced completely clean audio across ~2 minutes of racing at **170–205 FPS**:
+  - `dsSR=48000`, `cvarSR=48000`, `numBufs=32`, `dsBufSz=32768`, `ratio=0.5000`
+  - `blk/s=375`, `deq/s=375`, `ds/s=375`, `maxblk=448us`
+  - `under/s=0`, `hz/s=0`, `resync/s=0`, `drop/s=0`, `wave/s=0`, `ge7/s=0`
+  - `cuN/s=120`, `cuZ/s=48..81` (up to `344` at race start), `camZ/s=3288..20505/s`, **`camFix/s == camZ/s` (100% caught)**
+  - Pause/unpause cleanly dropped to `cuZ=0, cuN=0, camZ=0, camFix=0`.
