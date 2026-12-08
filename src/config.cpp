@@ -53,9 +53,20 @@ const char kDefaultIni[] =
     "\r\n"
     "; Maximum number of power-up sounds audible at once (game default 4, range 1-16).\r\n"
     "; -1 leaves the game's value untouched.\r\n"
-    "MaxAudiblePerks=-1\r\n";
+    "MaxAudiblePerks=-1\r\n"
+    "\r\n"
+    "; The PCGamingWiki high-FPS hex edit also doubles several unrelated game values\r\n"
+    "; (Shock power-up size, Shunt cone, drafting speeds, lens flare fade, dirt build-up,\r\n"
+    "; chase/orbit camera FOV CVars).\r\n"
+    "; 1 = restore them to stock. No effect on an unedited Blur.exe.\r\n"
+    "FixHexEditCollateral=1\r\n"
+    "\r\n"
+    "; Keep camera motion blur at its normal 60 FPS strength at high frame rates\r\n"
+    "; (the game compares against the previous frame, which gets too close at high FPS).\r\n"
+    "; 0 = game's own behaviour.\r\n"
+    "FixMotionBlur=1\r\n";
 
-AudioFixConfig g_config = { true, false, false, true, 1, true, true, true, 60, true, -1 };
+AudioFixConfig g_config = { true, false, false, true, 1, true, true, true, 60, true, -1, true, true };
 
 char g_moduleDir[MAX_PATH] = { 0 };
 char g_iniPath[MAX_PATH * 2] = { 0 };
@@ -171,6 +182,8 @@ void Config_Load(HMODULE hSelfModule)
     {
         g_config.maxAudiblePerks = 16;
     }
+    g_config.fixHexEditCollateral = ReadBool("FixHexEditCollateral", true);
+    g_config.fixMotionBlur = ReadBool("FixMotionBlur", true);
 }
 
 const AudioFixConfig& Config_Get()

@@ -8,6 +8,8 @@
 #include <mmsystem.h>
 
 #include <math.h>
+#include <cmath>
+#include <float.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -36,6 +38,7 @@ const uintptr_t kThunkNumWorkersVa = 0x01EF7F48u;    // thunk target used by 0x0
 const uintptr_t kThunkNumCpuMinusOneVa = 0x01EF7FE4u; // thunk target used by 0x0055F980
 const uintptr_t kVehSuspendDelayVa = 0x0124740Cu;    // Audio.MessageHandler.Vehicles.DistanceScalingSuspendDelay (value)
 const uintptr_t kMaxAudiblePerksVa = 0x01247810u;    // Audio.Subsystem.Pickups.MaxAudiblePerks (value)
+const uintptr_t kTickRateConstVa = 0x00E648B8u;   // float 60.0 (stock), changed by the PCGW hex edit
 const uint32_t kVehSuspendDelayBaseFrames = 30u;     // game default, tuned for 60 FPS
 
 const size_t kMaxPatchRecords = 32;
@@ -105,6 +108,11 @@ void StoreU32(uintptr_t va, uint32_t value)
 float LoadF32(uintptr_t va)
 {
     return *reinterpret_cast<volatile float*>(va);
+}
+
+void StoreF32(uintptr_t va, float value)
+{
+    *reinterpret_cast<volatile float*>(va) = value;
 }
 
 void BytesToHex(const uint8_t* bytes, size_t length, char* out, size_t outSize)
@@ -627,16 +635,140 @@ void __fastcall Hook_SetSampleRateBody(void* thisPtr, void* /*edx*/, uint32_t ra
 }
 
 // ---------------------------------------------------------------------------
+// 11. Hex-edit collateral restore.
+//
+// The PCGamingWiki high-FPS hex edit rewrites the shared 60.0f tick constant at
+// kTickRateConstVa. The same constant seeds the static initializers of several
+// unrelated CVars, so they come up doubled as well. Only values that still
+// equal the edited constant are restored; data or console overrides are left
+// untouched.
+// ---------------------------------------------------------------------------
+struct CollateralCvar
+{
+    const char* name;
+    uintptr_t object;
+};
+
+const CollateralCvar kCollateralCvars[] = {
+    { "Perks.Shock.SizeDenominator", 0x0123C27Cu },
+    { "Perks.Shunt.ConeAngle", 0x0123C4B4u },
+    { "Vehicle.Components.Drafting.KickInSpeed", 0x0112C894u },
+    { "Vehicle.Components.Drafting.VehicleAheadKickInSpeed", 0x0112C8CCu },
+    { "Amax.Views.ReflectionAuxFlaresNearFade", 0x0111EA70u },
+    { "Vehicle.Effects.DirtLayer.Detail.Duration", 0x0115DFE0u },
+    { "Camera2.Chase2.Fov", 0x01142850u },
+    { "Camera2.OrbitCamera.Fov", 0x01142C78u },
+};
+const size_t kCollateralCvarCount = sizeof(kCollateralCvars) / sizeof(kCollateralCvars[0]);
+
+float g_hexTickConst = 60.0f;
+bool g_collateralActive = false;
+bool g_collateralReadable[8] = {};
+
+void Collateral_Apply(bool logChanges)
+{
+    if (!g_collateralActive || !Config_Get().fixHexEditCollateral)
+    {
+        return;
+    }
+
+    for (size_t i = 0; i < kCollateralCvarCount; ++i)
+    {
+        const CollateralCvar& entry = kCollateralCvars[i];
+        if (!g_collateralReadable[i])
+        {
+            continue;
+        }
+
+        const uintptr_t valueVa = entry.object + 0x24u;
+        const uintptr_t defaultVa = entry.object + 0x28u;
+        float previous = 0.0f;
+        bool changed = false;
+
+        float current = LoadF32(valueVa);
+        if (current == g_hexTickConst)
+        {
+            StoreF32(valueVa, 60.0f);
+            previous = current;
+            changed = true;
+        }
+
+        current = LoadF32(defaultVa);
+        if (current == g_hexTickConst)
+        {
+            StoreF32(defaultVa, 60.0f);
+            if (!changed)
+            {
+                previous = current;
+            }
+            changed = true;
+        }
+
+        if (changed && logChanges)
+        {
+            Telemetry_Logf("[collateral] %s: %.3f -> 60", entry.name, (double)previous);
+        }
+    }
+}
+
+void Collateral_Init()
+{
+    if (!IsReadableRange((const void*)kTickRateConstVa, 4))
+    {
+        Telemetry_Logf("[collateral] tick constant unreadable, skipping");
+        return;
+    }
+
+    memcpy(&g_hexTickConst, (const void*)kTickRateConstVa, sizeof(g_hexTickConst));
+
+    if (g_hexTickConst == 60.0f)
+    {
+        Telemetry_Logf("[collateral] stock exe (tick constant 60), nothing to restore");
+        return;
+    }
+
+    if (!_finite(g_hexTickConst) || g_hexTickConst < 30.0f || g_hexTickConst > 1000.0f)
+    {
+        Telemetry_Logf("[collateral] unexpected tick constant %.3f, skipping",
+                       (double)g_hexTickConst);
+        return;
+    }
+
+    Telemetry_Logf("[collateral] hex-edited tick constant %.3f detected",
+                   (double)g_hexTickConst);
+
+    for (size_t i = 0; i < kCollateralCvarCount; ++i)
+    {
+        g_collateralReadable[i] =
+            IsReadableRange((const void*)(kCollateralCvars[i].object + 0x24u), 8);
+    }
+
+    const AudioFixConfig& config = Config_Get();
+    g_collateralActive = config.fixHexEditCollateral;
+    Collateral_Apply(true);
+}
+
+// ---------------------------------------------------------------------------
 // 7. Per-frame audio fixes + telemetry-only hooks.
 // ---------------------------------------------------------------------------
 typedef void (__thiscall *FnAudioManagerUpdate)(void* thisPtr);
 FnAudioManagerUpdate g_origAudioManagerUpdate = nullptr;
 LONGLONG g_qpcFrequency = 0;
 
+// Implemented in section 12 (motion blur) below.
+extern bool g_mbLockInitialized;
+bool MotionBlur_GetGamePrev(void* cam, float outPos[3]);
+void MotionBlur_LogTick();
+
+// Smoothed rendered-frame duration.
+double g_avgFrameSec = 1.0 / 60.0;
+
 void PerFrameAudioFixes()
 {
+    Collateral_Apply(false);
+    MotionBlur_LogTick();
+
     static LONGLONG lastQpc = 0;
-    static double avgFrameSec = 1.0 / 60.0;
     static bool readabilityChecked = false;
     static bool vehSuspendReadable = false;
     static bool maxPerksReadable = false;
@@ -651,7 +783,7 @@ void PerFrameAudioFixes()
         const double dt = (double)(now.QuadPart - lastQpc) / (double)g_qpcFrequency;
         if (dt >= 0.0002 && dt <= 0.25)
         {
-            avgFrameSec = avgFrameSec * 0.9 + dt * 0.1;
+            g_avgFrameSec = g_avgFrameSec * 0.9 + dt * 0.1;
         }
     }
     lastQpc = now.QuadPart;
@@ -667,7 +799,7 @@ void PerFrameAudioFixes()
 
     if (config.fixVehicleSuspendDelay && vehSuspendReadable)
     {
-        const double fps = 1.0 / avgFrameSec;
+        const double fps = 1.0 / g_avgFrameSec;
         uint32_t target = (uint32_t)(kVehSuspendDelayBaseFrames * fps / 60.0 + 0.5);
         if (target < kVehSuspendDelayBaseFrames)
         {
@@ -851,6 +983,22 @@ Vec3* __fastcall Hook_CameraGetVelocity(void* thisPtr, void* /*edx*/, Vec3* out)
         reinterpret_cast<const uint8_t*>(thisPtr) + 0x9C);
     const float kDtEps = 1.0e-5f;
 
+    // Motion blur writes a synthetic previous view into +0x70, but Doppler must
+    // keep using the game's own previous position. The original call above has
+    // already consumed its own state, so overwrite only the returned value.
+    if (Config_Get().fixMotionBlur && g_mbLockInitialized && camDt > kDtEps)
+    {
+        float gamePrevPos[3];
+        if (MotionBlur_GetGamePrev(thisPtr, gamePrevPos))
+        {
+            const float* pos = reinterpret_cast<const float*>(
+                reinterpret_cast<const uint8_t*>(thisPtr) + 0x2C);
+            out->x = (pos[0] - gamePrevPos[0]) / camDt;
+            out->y = (pos[1] - gamePrevPos[1]) / camDt;
+            out->z = (pos[2] - gamePrevPos[2]) / camDt;
+        }
+    }
+
     if (camDt > kDtEps)
     {
         if (Config_Get().logTelemetry)
@@ -938,6 +1086,424 @@ Vec3* __fastcall Hook_CameraGetVelocity(void* thisPtr, void* /*edx*/, Vec3* out)
     }
 
     return ret;
+}
+
+// ---------------------------------------------------------------------------
+// 12. Motion blur: compare against the camera pose from 1/60 s ago.
+//
+// Camera::BeginUpdate (0x00589D00) copies the current view (pos, rot, fovTotal)
+// into the previous view (+0x70..+0x8F) before the camera moves for the frame,
+// so at stock 60 FPS the previous view is the pose from 1/60 s earlier. At high
+// frame rates the previous frame is much closer, which made the blur uneven.
+// Keep a short history of the entry views and write the interpolated pose from
+// now - 1/60 s into the previous view instead. Camera::GetVelocity must still
+// see the game's own previous position; Hook_CameraGetVelocity corrects its
+// result from gamePrev.
+// ---------------------------------------------------------------------------
+struct MbSample
+{
+    double t;
+    float view[8];   // pos(3), rot(4), fovTotal(1): same layout as +0x70
+};
+
+const size_t kMbHistory = 48;
+
+struct MbCamSlot
+{
+    void* cam;
+    double lastCallT;
+    size_t head;
+    size_t count;
+    MbSample hist[kMbHistory];
+    float gamePrev[8];
+    bool gamePrevValid;
+
+    // Probes (2 s window).
+    LONG calls;
+    LONG zeroDtCalls;
+    LONG zeroDtMoved;
+    double blurSum;
+    float blurMin;
+    float blurMax;
+    double gameBlurSum;
+    LONG blurN;
+
+    float lastEntryPos[3];
+    float lastWrittenPrev[3];
+    bool haveLast;
+};
+
+const size_t kMbSlots = 8;
+MbCamSlot g_mbSlots[kMbSlots] = {};
+CRITICAL_SECTION g_mbLock;
+bool g_mbLockInitialized = false;
+
+const double kMbLookbackSec = 1.0 / 60.0;
+
+void MbPushSample(MbCamSlot* slot, double t, const float view[8])
+{
+    if (slot->count == 0)
+    {
+        slot->head = 0;
+    }
+
+    slot->hist[slot->head].t = t;
+    memcpy(slot->hist[slot->head].view, view, sizeof(slot->hist[slot->head].view));
+    slot->head = (slot->head + 1) % kMbHistory;
+    if (slot->count < kMbHistory)
+    {
+        ++slot->count;
+    }
+}
+
+MbCamSlot* MbFindSlot(void* cam, bool create)
+{
+    for (size_t i = 0; i < kMbSlots; ++i)
+    {
+        if (g_mbSlots[i].cam == cam)
+        {
+            return &g_mbSlots[i];
+        }
+    }
+
+    if (!create)
+    {
+        return nullptr;
+    }
+
+    MbCamSlot* slot = nullptr;
+    for (size_t i = 0; i < kMbSlots; ++i)
+    {
+        if (g_mbSlots[i].cam == nullptr)
+        {
+            slot = &g_mbSlots[i];
+            break;
+        }
+    }
+
+    if (slot == nullptr)
+    {
+        slot = &g_mbSlots[0];
+        for (size_t i = 1; i < kMbSlots; ++i)
+        {
+            if (g_mbSlots[i].lastCallT < slot->lastCallT)
+            {
+                slot = &g_mbSlots[i];
+            }
+        }
+    }
+
+    memset(slot, 0, sizeof(*slot));
+    slot->cam = cam;
+    slot->blurMin = FLT_MAX;
+    return slot;
+}
+
+bool MotionBlur_GetGamePrev(void* cam, float outPos[3])
+{
+    if (!g_mbLockInitialized)
+    {
+        return false;
+    }
+
+    bool found = false;
+    EnterCriticalSection(&g_mbLock);
+    MbCamSlot* slot = MbFindSlot(cam, false);
+    if (slot != nullptr && slot->gamePrevValid)
+    {
+        outPos[0] = slot->gamePrev[0];
+        outPos[1] = slot->gamePrev[1];
+        outPos[2] = slot->gamePrev[2];
+        found = true;
+    }
+    LeaveCriticalSection(&g_mbLock);
+    return found;
+}
+
+typedef void (__thiscall *FnCameraBeginUpdate)(void* cam, float dt);
+FnCameraBeginUpdate g_origCameraBeginUpdate = nullptr;
+
+void __fastcall Hook_CameraBeginUpdate(void* cam, void* /*edx*/, float dt)
+{
+    if (g_origCameraBeginUpdate == nullptr)
+    {
+        return;
+    }
+
+    if (cam == nullptr || !Config_Get().fixMotionBlur ||
+        !g_mbLockInitialized || g_qpcFrequency <= 0)
+    {
+        g_origCameraBeginUpdate(cam, dt);
+        return;
+    }
+
+    LARGE_INTEGER qpc;
+    QueryPerformanceCounter(&qpc);
+    const double now = (double)qpc.QuadPart / (double)g_qpcFrequency;
+
+    const uint8_t* camBytes = reinterpret_cast<const uint8_t*>(cam);
+    float entryView[8];
+    memcpy(entryView, camBytes + 0x2C, 3 * sizeof(float));
+    memcpy(entryView + 3, camBytes + 0x48, 4 * sizeof(float));
+    entryView[7] = *reinterpret_cast<const float*>(camBytes + 0x90) +
+                   *reinterpret_cast<const float*>(camBytes + 0x58);
+
+    EnterCriticalSection(&g_mbLock);
+    MbCamSlot* slot = MbFindSlot(cam, true);
+    if (slot == nullptr)
+    {
+        LeaveCriticalSection(&g_mbLock);
+        g_origCameraBeginUpdate(cam, dt);
+        return;
+    }
+
+    if (Config_Get().logTelemetry)
+    {
+        ++slot->calls;
+        if (!(dt > 1.0e-5f))
+        {
+            ++slot->zeroDtCalls;
+            if (slot->haveLast &&
+                (entryView[0] != slot->lastEntryPos[0] ||
+                 entryView[1] != slot->lastEntryPos[1] ||
+                 entryView[2] != slot->lastEntryPos[2]))
+            {
+                ++slot->zeroDtMoved;
+            }
+        }
+
+        if (slot->haveLast)
+        {
+            const float dx = entryView[0] - slot->lastWrittenPrev[0];
+            const float dy = entryView[1] - slot->lastWrittenPrev[1];
+            const float dz = entryView[2] - slot->lastWrittenPrev[2];
+            const float blur = sqrtf(dx * dx + dy * dy + dz * dz);
+            slot->blurSum += (double)blur;
+            if (slot->blurN == 0 || blur < slot->blurMin)
+            {
+                slot->blurMin = blur;
+            }
+            if (blur > slot->blurMax)
+            {
+                slot->blurMax = blur;
+            }
+            ++slot->blurN;
+
+            const float gx = entryView[0] - slot->lastEntryPos[0];
+            const float gy = entryView[1] - slot->lastEntryPos[1];
+            const float gz = entryView[2] - slot->lastEntryPos[2];
+            slot->gameBlurSum += (double)sqrtf(gx * gx + gy * gy + gz * gz);
+        }
+
+        slot->lastEntryPos[0] = entryView[0];
+        slot->lastEntryPos[1] = entryView[1];
+        slot->lastEntryPos[2] = entryView[2];
+    }
+
+    const double gap = now - slot->lastCallT;
+    if (slot->count == 0 || gap > 0.1)
+    {
+        slot->count = 0;
+        MbPushSample(slot, now, entryView);
+    }
+    else if (gap < 0.0005)
+    {
+        // Same-frame duplicate call: this entry view is not a new rendered pose.
+    }
+    else
+    {
+        MbPushSample(slot, slot->lastCallT, entryView);
+    }
+    slot->lastCallT = now;
+
+    LeaveCriticalSection(&g_mbLock);
+    g_origCameraBeginUpdate(cam, dt);
+    EnterCriticalSection(&g_mbLock);
+
+    slot = MbFindSlot(cam, false);
+    if (slot == nullptr)
+    {
+        LeaveCriticalSection(&g_mbLock);
+        return;
+    }
+
+    memcpy(slot->gamePrev, camBytes + 0x70, sizeof(slot->gamePrev));
+    slot->gamePrevValid = true;
+
+    if (gap >= kMbLookbackSec || slot->count < 2)
+    {
+        // Stock behaviour at <= 60 FPS: keep the view the game just wrote.
+        memcpy(slot->lastWrittenPrev, slot->gamePrev, sizeof(slot->lastWrittenPrev));
+    }
+    else
+    {
+        const double targetT = now - kMbLookbackSec;
+        const size_t newestIdx = (slot->head + kMbHistory - 1) % kMbHistory;
+        const size_t oldestIdx = (slot->head + kMbHistory - slot->count) % kMbHistory;
+        const MbSample* newest = &slot->hist[newestIdx];
+        const MbSample* oldest = &slot->hist[oldestIdx];
+
+        float blurView[8];
+        if (targetT < oldest->t)
+        {
+            memcpy(blurView, oldest->view, sizeof(blurView));
+        }
+        else if (targetT >= newest->t)
+        {
+            memcpy(blurView, newest->view, sizeof(blurView));
+        }
+        else
+        {
+            const MbSample* older = nullptr;
+            const MbSample* newer = newest;
+            for (size_t i = 1; i < slot->count; ++i)
+            {
+                const size_t idx = (slot->head + kMbHistory - 1 - i) % kMbHistory;
+                const MbSample* sample = &slot->hist[idx];
+                if (sample->t <= targetT)
+                {
+                    older = sample;
+                    break;
+                }
+                newer = sample;
+            }
+
+            if (older == nullptr)
+            {
+                memcpy(blurView, oldest->view, sizeof(blurView));
+            }
+            else
+            {
+                float f = 0.0f;
+                if (newer->t > older->t)
+                {
+                    f = (float)((targetT - older->t) / (newer->t - older->t));
+                }
+                if (f < 0.0f)
+                {
+                    f = 0.0f;
+                }
+                if (f > 1.0f)
+                {
+                    f = 1.0f;
+                }
+
+                for (size_t i = 0; i < 3; ++i)
+                {
+                    blurView[i] = older->view[i] +
+                                  (newer->view[i] - older->view[i]) * f;
+                }
+                blurView[7] = older->view[7] +
+                              (newer->view[7] - older->view[7]) * f;
+
+                float q1[4];
+                memcpy(q1, newer->view + 3, sizeof(q1));
+                const float dot = older->view[3] * q1[0] +
+                                  older->view[4] * q1[1] +
+                                  older->view[5] * q1[2] +
+                                  older->view[6] * q1[3];
+                if (dot < 0.0f)
+                {
+                    for (size_t i = 0; i < 4; ++i)
+                    {
+                        q1[i] = -q1[i];
+                    }
+                }
+
+                float q[4];
+                for (size_t i = 0; i < 4; ++i)
+                {
+                    q[i] = older->view[3 + i] +
+                           (q1[i] - older->view[3 + i]) * f;
+                }
+                const float length = sqrtf(q[0] * q[0] + q[1] * q[1] +
+                                           q[2] * q[2] + q[3] * q[3]);
+                if (length < 1.0e-6f)
+                {
+                    memcpy(blurView + 3, q1, sizeof(q1));
+                }
+                else
+                {
+                    for (size_t i = 0; i < 4; ++i)
+                    {
+                        blurView[3 + i] = q[i] / length;
+                    }
+                }
+            }
+        }
+
+        memcpy(reinterpret_cast<uint8_t*>(cam) + 0x70, blurView, sizeof(blurView));
+        memcpy(slot->lastWrittenPrev, blurView, sizeof(slot->lastWrittenPrev));
+    }
+
+    slot->haveLast = true;
+    LeaveCriticalSection(&g_mbLock);
+}
+
+void MotionBlur_Init()
+{
+    Telemetry_Logf("[motionblur] history mode (pose from 1/60 s ago), shutter untouched");
+}
+
+void MotionBlur_LogTick()
+{
+    if (!Config_Get().logTelemetry || !g_mbLockInitialized || g_qpcFrequency <= 0)
+    {
+        return;
+    }
+
+    static LONGLONG lastLogQpc = 0;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (lastLogQpc != 0 && now.QuadPart - lastLogQpc < g_qpcFrequency * 2)
+    {
+        return;
+    }
+    lastLogQpc = now.QuadPart;
+
+    EnterCriticalSection(&g_mbLock);
+
+    MbCamSlot* busiest = nullptr;
+    for (size_t i = 0; i < kMbSlots; ++i)
+    {
+        if (g_mbSlots[i].cam != nullptr &&
+            (busiest == nullptr || g_mbSlots[i].calls > busiest->calls))
+        {
+            busiest = &g_mbSlots[i];
+        }
+    }
+
+    if (busiest != nullptr && busiest->calls > 0)
+    {
+        const double avg = (busiest->blurN > 0)
+                               ? busiest->blurSum / (double)busiest->blurN
+                               : 0.0;
+        const double gameAvg = (busiest->blurN > 0)
+                                   ? busiest->gameBlurSum / (double)busiest->blurN
+                                   : 0.0;
+        const float blurMin = (busiest->blurN > 0) ? busiest->blurMin : 0.0f;
+        const float blurMax = (busiest->blurN > 0) ? busiest->blurMax : 0.0f;
+        Telemetry_Logf("[mblur] cam=0x%08X calls=%ld zeroDt=%ld zeroDtMoved=%ld "
+                       "blur min/avg/max=%.4f/%.4f/%.4f gameBlurAvg=%.4f",
+                       (unsigned)(uintptr_t)busiest->cam, busiest->calls,
+                       busiest->zeroDtCalls, busiest->zeroDtMoved,
+                       (double)blurMin, avg, (double)blurMax, gameAvg);
+    }
+
+    for (size_t i = 0; i < kMbSlots; ++i)
+    {
+        MbCamSlot& slot = g_mbSlots[i];
+        slot.calls = 0;
+        slot.zeroDtCalls = 0;
+        slot.zeroDtMoved = 0;
+        slot.blurSum = 0.0;
+        slot.blurMin = FLT_MAX;
+        slot.blurMax = 0.0f;
+        slot.gameBlurSum = 0.0;
+        slot.blurN = 0;
+    }
+
+    LeaveCriticalSection(&g_mbLock);
 }
 
 // ---------------------------------------------------------------------------
@@ -1190,11 +1756,23 @@ void Hooks_InstallAll()
 
     InitializeCriticalSection(&g_camVelLock);
     g_camVelLockInitialized = true;
+    InitializeCriticalSection(&g_mbLock);
+    g_mbLockInitialized = true;
 
     LARGE_INTEGER frequency;
     if (QueryPerformanceFrequency(&frequency))
     {
         g_qpcFrequency = frequency.QuadPart;
+    }
+
+    if (config.fixHexEditCollateral)
+    {
+        Collateral_Init();
+    }
+
+    if (config.fixMotionBlur)
+    {
+        MotionBlur_Init();
     }
 
     if (config.logTelemetry)
@@ -1249,13 +1827,20 @@ void Hooks_InstallAll()
                          (void**)&g_origCameraGetVelocity, "Camera::GetVelocity");
     }
 
+    if (config.fixMotionBlur)
+    {
+        InstallEntryHook(SIG_CAMERA_BEGIN_UPDATE, 6, (uintptr_t)&Hook_CameraBeginUpdate,
+                         (void**)&g_origCameraBeginUpdate, "Camera::BeginUpdate");
+    }
+
     if (config.logTelemetry)
     {
         InstallEntryHook(SIG_UPDATE_TIMING_GLOBALS, 6, (uintptr_t)&Hook_UpdateTimingGlobals,
                          (void**)&g_origUpdateTimingGlobals, "UpdateAudioTimingGlobals");
     }
 
-    if (config.logTelemetry || config.fixVehicleSuspendDelay || config.maxAudiblePerks >= 1)
+    if (config.logTelemetry || config.fixVehicleSuspendDelay || config.maxAudiblePerks >= 1 ||
+        config.fixHexEditCollateral || config.fixMotionBlur)
     {
         InstallEntryHook(SIG_AUDIOMANAGER_UPDATE, 7, (uintptr_t)&Hook_AudioManagerUpdate,
                          (void**)&g_origAudioManagerUpdate, "AudioManager::Update");

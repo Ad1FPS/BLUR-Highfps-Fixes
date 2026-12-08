@@ -17,6 +17,8 @@ struct AudioFixConfig
     int  menuRepeatHz;          // MenuRepeatHz (reference rate the game's frame counts were tuned for)
     bool fixVehicleSuspendDelay; // FixVehicleSuspendDelay
     int  maxAudiblePerks;        // MaxAudiblePerks (-1 = leave the game's value untouched)
+    bool fixHexEditCollateral;   // FixHexEditCollateral (group A)
+    bool fixMotionBlur;          // FixMotionBlur
 };
 
 // Loads (and if necessary creates) blur_audiofix.ini next to the supplied module.

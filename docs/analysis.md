@@ -125,3 +125,34 @@ However, telemetry showed `upd/s=175..285` while the engine sound warbled contin
 - Runs at the start of the existing `AudioManager::Update` entry hook (`0x0053A150`, once per frame on the game thread). Frame time is smoothed with an EMA (`alpha = 0.1`, samples outside 0.2-250 ms ignored); the CVar value is set to `round(30 * fps / 60)` clamped to `30..600`, rewritten only when it drifts more than 5% from the target.
 - `MaxAudiblePerks` (`1..16`) is written to `0x01247810` whenever the game's value differs; `-1` (default) leaves it alone.
 - Verification at ~280 FPS (DXVK): suspends dropped from 23-37/s to 0-1/s; hands-on: the on/off clipping of nearby cars is gone. Some sounds can still drop out in a 20-car pack with many power-ups (likely the engine's global voice limit).
+
+## 8. PCGamingWiki Hex-Edit Collateral
+
+### 8.1 Shared `60.0` constant seeds unrelated CVar defaults
+- The PCGW edit changes the `.rdata` float at `0x00E648B8` (49 code refs). Besides the tick rate in the main loop, static initializers load it as the default of 8 float CVars (registered by `0x004F6BA0`/`0x004F6BE0`; value at `+0x24`, default at `+0x28`): `Perks.Shock.SizeDenominator` (`0x0123C27C`), `Perks.Shunt.ConeAngle` (`0x0123C4B4`), `Vehicle.Components.Drafting.KickInSpeed` (`0x0112C894`) and `.VehicleAheadKickInSpeed` (`0x0112C8CC`), `Amax.Views.ReflectionAuxFlaresNearFade` (`0x0111EA70`), `Vehicle.Effects.DirtLayer.Detail.Duration` (`0x0115DFE0`), `Camera2.Chase2.Fov` (`0x01142850`), `Camera2.OrbitCamera.Fov` (`0x01142C78`). Five more uses are slider-range maxima (harmless).
+- A read-only memory reader on a running game confirmed all 8 stay at `120` for the whole session (no data override). Shock domes being half size matches PCGW's "reduced Shock range".
+- `Camera2.Chase2.Fov` turned out not to drive the race chase camera (screenshots identical either way; the rendered view is a normal ~60 deg vertical FOV).
+
+### 8.2 The Fix (`FixHexEditCollateral=1`)
+- Reads the live constant; if it is not `60.0` (and within 30..1000), every CVar value/default that still equals it exactly is set to `60.0`, at install time and re-checked once per frame from the `AudioManager::Update` hook. No-op on a stock exe; deliberate overrides are left alone.
+- Verified: log shows all 8 restored at load; live reads show `60` throughout; in-game testing confirmed Shocks back to normal size, handling unchanged.
+- Not done: the remaining ~35 game-code refs to `60.0` and 29 to the `1/60` floats are unclassified (some are genuine seconds-to-ticks conversions that must follow the tick rate). No symptom currently points at them.
+
+## 9. Motion Blur at High FPS
+
+### 9.1 Root Cause
+- `Camera::BeginUpdate` (`0x00589D00`, `__thiscall(float dt)`, `ret 4`) runs every rendered frame and copies the current camera position/rotation/FOV into the previous-view slot (`+0x70..+0x8C`). Motion blur compares the current view with that slot. On 0-tick frames (most frames at high FPS) nothing moved, so previous == current and the blur disappears; only tick frames show any blur.
+- With the 120 Hz hex edit each tick moves the camera half as far, so even tick frames get half the blur length.
+- `Game.UpdateMotionBlurOnFrameSkip` (bool CVar `0x0113315C`, default 1) is registered but its value is never read in code.
+- The shader blur constant is `taps_step * MotionBlurDoF.ShutterAngle` (`0x00657F7E`; `[obj+0x40] = 1/(taps-1)` is the quality setting, not frame-dependent).
+
+### 9.2 The Fix (`FixMotionBlur=1`)
+- First attempt: keep the previous view on 0-tick frames and scale `ShutterAngle` by tick/60. Blur appeared, but its strength varied from frame to frame (the gap to the frozen view depended on where a frame fell between ticks, and the camera also moves on 0-tick frames).
+- Final version: entry hook on `0x00589D00` (6 stolen bytes) keeps a short per-camera history of the view at each call (pos, rotation quaternion, total FOV, timestamped with QPC) and writes the pose from **1/60 s ago** (linear position/FOV, normalised-lerp rotation) into the previous-view slot. That is exactly what the previous view holds at stock 60 FPS, so blur strength matches 60 FPS at any frame rate and any tick rate. The shutter angle is no longer touched. At <= 60 FPS the game's own value is kept.
+- `Camera::GetVelocity` (`0x005894B0`) computes `(pos - prevPos) / dt` from the same slot, so the velocity hook recomputes it from the game's own previous position (saved right after the original `BeginUpdate`); audio Doppler is unaffected.
+- Verified in-game at ~280 FPS: blur consistent across screenshots in a race; engine audio still clean.
+
+## 10. Showroom Camera (not fixed)
+- Auto-spin is correct at high FPS; manual right-stick rotation is too fast. Dropped after three attempts (rarely used feature); documented as a known issue.
+- Findings: the showroom camera reads the right stick itself through `Input_GetAxisRaw` (`0x00843590`) at `0x00B6B533`/`0x00B6B546` (axes 6/7, ~1 call per rendered frame, silent in races). Neither the menu stick messages (`0xA2193025/26`, posted at `0x00C35454`/`0x00C354B7`) nor the front-end raw reader (`0x00C333F0`) are involved.
+- In manual mode `0x00B68D70` turns the stick into a target heading/elevation (`x * pi * scale + offset`, clamped), and `0x00B6B5B6` eases toward it per frame with `heading = heading * a + target * (1 - a)`, `a = params[+0x3C]` (`params = cam+0xD8`). Rewriting `a` to `a^(60*dt)` before the easing made no noticeable difference, so the frame-rate-dependent part is elsewhere (possibly the target itself or a downstream accumulation); not pursued further.

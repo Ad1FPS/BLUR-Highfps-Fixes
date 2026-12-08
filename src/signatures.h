@@ -108,6 +108,11 @@ static const uint8_t SIG_INPUT_ISREPEAT_BYTES[10] = {
     0x8B, 0x44, 0x24, 0x04, 0x8B, 0x49, 0x08, 0xC1, 0xE0, 0x04
 };
 
+// 0x00589D00 - Camera::BeginUpdate entry (movss xmm0, [esp+4]; movss [ecx+0x9C], xmm0).
+static const uint8_t SIG_CAMERA_BEGIN_UPDATE_BYTES[14] = {
+    0xF3, 0x0F, 0x10, 0x44, 0x24, 0x04, 0xF3, 0x0F, 0x11, 0x81, 0x9C, 0x00, 0x00, 0x00
+};
+
 static const PatchSignature SIG_AUDIOGRAPH_SCRATCH = {
     "AudioGraph::GetAudioScratchBuf", 0x00563215u, SIG_AUDIOGRAPH_SCRATCH_BYTES, 16
 };
@@ -180,6 +185,10 @@ static const PatchSignature SIG_INPUT_ISREPEAT = {
     "Input::IsRepeat", 0x008434C0u, SIG_INPUT_ISREPEAT_BYTES, 10
 };
 
+static const PatchSignature SIG_CAMERA_BEGIN_UPDATE = {
+    "Camera::BeginUpdate", 0x00589D00u, SIG_CAMERA_BEGIN_UPDATE_BYTES, 14
+};
+
 static const PatchSignature kAllSignatures[] = {
     SIG_AUDIOGRAPH_SCRATCH,
     SIG_DSOUND_WRITE,
@@ -198,7 +207,8 @@ static const PatchSignature kAllSignatures[] = {
     SIG_VOICE1_SETPITCH,
     SIG_VOICE2_SETPITCH,
     SIG_VEH_SET_RPM_CALL,
-    SIG_INPUT_ISREPEAT
+    SIG_INPUT_ISREPEAT,
+    SIG_CAMERA_BEGIN_UPDATE
 };
 
 static const size_t kAllSignaturesCount = sizeof(kAllSignatures) / sizeof(kAllSignatures[0]);
