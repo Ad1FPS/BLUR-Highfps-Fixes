@@ -98,13 +98,7 @@ build\verify_sigs.exe "C:\path\to\Blur\Blur.exe"
 - **Variants:** the same exe unmodified (60 Hz) and with the PCGamingWiki 120 FPS hex edit.
 - **Settings:** Audio Quality **High** (48 kHz), roughly 170-280 FPS, Windows 11, both native Direct3D 9 and [DXVK](https://github.com/doitsujin/dxvk) v3.2.
 
-Other builds may behave differently. To check your copy, run the bundled signature checker (included in the release zip, or build it yourself):
-
-```bat
-verify_sigs.exe "C:\path\to\Blur\Blur.exe"
-```
-
-`RESULT: PASS` (18/18) means your exe has exactly the code this fix expects. If some signatures fail, the DLL detects the mismatch at runtime and **skips** the affected fix instead of patching, so the game still runs, just without that part of the fix. Reports from other versions are welcome in the Issues tab.
+Other builds may behave differently. Before patching, the DLL checks every spot it hooks against the expected bytes; if your exe differs, it **skips** the affected fix instead of patching, so the game still runs, just without that part of the fix. To see what applied on your copy, set `LogTelemetry=1`, start the game once, and look for `[sig] MISMATCH` lines in `blur_audiofix.log` (all `[sig] OK` = everything matched). If you build from source, `build\verify_sigs.exe` does the same check offline. Reports from other versions are welcome in the Issues tab.
 
 ### Notes
 - The proxy only patches the game's audio/camera code in `.text`; it never touches the copy-protection section.
