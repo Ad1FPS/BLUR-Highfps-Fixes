@@ -114,3 +114,14 @@ However, telemetry showed `upd/s=175..285` while the engine sound warbled contin
 - `count == 1` still returns `true` on the exact press frame. For `period > 0` the hook returns `true` only on frames where the virtual count crosses a repeat point (`v >= delay`, `(v - delay) % period == 0`), so repeats happen exactly where they would at 60 FPS. `period == 0` ("held long enough") stays a continuous check (`virtual >= delay`). The game's raw counter is never modified.
 - Hands-on verification at ~280 FPS (DXVK): one tap = one entry, holding gives the 60 FPS cadence, audio unaffected, clean quit.
 
+## 7. AI Car Audio Clipping in Crowded Packs
+
+### 7.1 Root Cause: Frame-Counted Suspend/Resume Debounce
+- The vehicle audio message handler (state machine around `0x00C7F491`) keeps a per-car state at `[idx*8 + 0x012449F8]` (`1` = should suspend, `2` = should resume, `3` = suspended, `4` = resumed) and a countdown at `+4`. The countdown is decremented once per call (once per rendered frame) and reloaded from `[0x0124740C]`, the current value of the int CVar `Audio.MessageHandler.Vehicles.DistanceScalingSuspendDelay` (object `0x012473E8`, registered with default `30`). When it reaches zero the car's audio is suspended (`0x00536440`) or resumed (`0x00536470`).
+- `30` frames = 500 ms at 60 FPS but ~107 ms at 280 FPS, so cars near the distance threshold toggle rapidly. Telemetry on the call sites: 23-37 suspends/s (and similar resumes) during races at ~280 FPS.
+- Related caps found: `Audio.Subsystem.Pickups.MaxAudiblePerks` (value `0x01247810`, default `4`, compared against a live counter, safe to raise) and `Audio.Subsystem.Collisions.MaxNoCollisions` (`10`, appears to size a pool; left alone).
+
+### 7.2 The Fix (`FixVehicleSuspendDelay=1`, `MaxAudiblePerks`)
+- Runs at the start of the existing `AudioManager::Update` entry hook (`0x0053A150`, once per frame on the game thread). Frame time is smoothed with an EMA (`alpha = 0.1`, samples outside 0.2-250 ms ignored); the CVar value is set to `round(30 * fps / 60)` clamped to `30..600`, rewritten only when it drifts more than 5% from the target.
+- `MaxAudiblePerks` (`1..16`) is written to `0x01247810` whenever the game's value differs; `-1` (default) leaves it alone.
+- Verification at ~280 FPS (DXVK): suspends dropped from 23-37/s to 0-1/s; hands-on: the on/off clipping of nearby cars is gone. Some sounds can still drop out in a 20-car pack with many power-ups (likely the engine's global voice limit).

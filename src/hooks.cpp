@@ -34,6 +34,9 @@ const uintptr_t kNumWorkersVa = 0x0113650Cu;         // g_numWorkers
 const uintptr_t kNumCpuMinusOneVa = 0x01136520u;     // g_numCpuMinus1
 const uintptr_t kThunkNumWorkersVa = 0x01EF7F48u;    // thunk target used by 0x00547910
 const uintptr_t kThunkNumCpuMinusOneVa = 0x01EF7FE4u; // thunk target used by 0x0055F980
+const uintptr_t kVehSuspendDelayVa = 0x0124740Cu;    // Audio.MessageHandler.Vehicles.DistanceScalingSuspendDelay (value)
+const uintptr_t kMaxAudiblePerksVa = 0x01247810u;    // Audio.Subsystem.Pickups.MaxAudiblePerks (value)
+const uint32_t kVehSuspendDelayBaseFrames = 30u;     // game default, tuned for 60 FPS
 
 const size_t kMaxPatchRecords = 32;
 const size_t kTrampolinePageSize = 4096;
@@ -624,13 +627,95 @@ void __fastcall Hook_SetSampleRateBody(void* thisPtr, void* /*edx*/, uint32_t ra
 }
 
 // ---------------------------------------------------------------------------
-// 7. Telemetry-only hooks.
+// 7. Per-frame audio fixes + telemetry-only hooks.
 // ---------------------------------------------------------------------------
 typedef void (__thiscall *FnAudioManagerUpdate)(void* thisPtr);
 FnAudioManagerUpdate g_origAudioManagerUpdate = nullptr;
+LONGLONG g_qpcFrequency = 0;
+
+void PerFrameAudioFixes()
+{
+    static LONGLONG lastQpc = 0;
+    static double avgFrameSec = 1.0 / 60.0;
+    static bool readabilityChecked = false;
+    static bool vehSuspendReadable = false;
+    static bool maxPerksReadable = false;
+    static bool delayLogStarted = false;
+    static LONGLONG lastDelayLogQpc = 0;
+
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+
+    if (lastQpc != 0 && g_qpcFrequency > 0)
+    {
+        const double dt = (double)(now.QuadPart - lastQpc) / (double)g_qpcFrequency;
+        if (dt >= 0.0002 && dt <= 0.25)
+        {
+            avgFrameSec = avgFrameSec * 0.9 + dt * 0.1;
+        }
+    }
+    lastQpc = now.QuadPart;
+
+    if (!readabilityChecked)
+    {
+        readabilityChecked = true;
+        vehSuspendReadable = IsReadableRange((const void*)kVehSuspendDelayVa, 4);
+        maxPerksReadable = IsReadableRange((const void*)kMaxAudiblePerksVa, 4);
+    }
+
+    const AudioFixConfig& config = Config_Get();
+
+    if (config.fixVehicleSuspendDelay && vehSuspendReadable)
+    {
+        const double fps = 1.0 / avgFrameSec;
+        uint32_t target = (uint32_t)(kVehSuspendDelayBaseFrames * fps / 60.0 + 0.5);
+        if (target < kVehSuspendDelayBaseFrames)
+        {
+            target = kVehSuspendDelayBaseFrames;
+        }
+        if (target > 600u)
+        {
+            target = 600u;
+        }
+
+        const uint32_t current = LoadU32(kVehSuspendDelayVa);
+        if (current != target)
+        {
+            const uint32_t difference = (current > target) ? (current - target)
+                                                           : (target - current);
+            if ((uint64_t)difference * 20u > (uint64_t)target ||
+                current < kVehSuspendDelayBaseFrames)
+            {
+                StoreU32(kVehSuspendDelayVa, target);
+
+                const bool logDue =
+                    !delayLogStarted ||
+                    (g_qpcFrequency > 0 &&
+                     now.QuadPart - lastDelayLogQpc >= g_qpcFrequency * 5);
+                if (logDue)
+                {
+                    Telemetry_Logf("[fix] vehicle suspend delay -> %u frames (~%.0f FPS)",
+                                   target, fps);
+                    delayLogStarted = true;
+                    lastDelayLogQpc = now.QuadPart;
+                }
+            }
+        }
+    }
+
+    if (config.maxAudiblePerks >= 1 && maxPerksReadable)
+    {
+        if (LoadU32(kMaxAudiblePerksVa) != (uint32_t)config.maxAudiblePerks)
+        {
+            StoreU32(kMaxAudiblePerksVa, (uint32_t)config.maxAudiblePerks);
+            Telemetry_Logf("[fix] MaxAudiblePerks -> %d", config.maxAudiblePerks);
+        }
+    }
+}
 
 void __fastcall Hook_AudioManagerUpdate(void* thisPtr, void* /*edx*/)
 {
+    PerFrameAudioFixes();
     InterlockedIncrement(&g_stats.gameAudioUpdates);
     if (g_origAudioManagerUpdate != nullptr)
     {
@@ -640,7 +725,6 @@ void __fastcall Hook_AudioManagerUpdate(void* thisPtr, void* /*edx*/)
 
 typedef void (__thiscall *FnAudioSystemRender)(void* thisPtr);
 FnAudioSystemRender g_origAudioSystemRender = nullptr;
-LONGLONG g_qpcFrequency = 0;
 
 void __fastcall Hook_AudioSystemRender(void* thisPtr, void* /*edx*/)
 {
@@ -1171,13 +1255,17 @@ void Hooks_InstallAll()
                          (void**)&g_origUpdateTimingGlobals, "UpdateAudioTimingGlobals");
     }
 
+    if (config.logTelemetry || config.fixVehicleSuspendDelay || config.maxAudiblePerks >= 1)
+    {
+        InstallEntryHook(SIG_AUDIOMANAGER_UPDATE, 7, (uintptr_t)&Hook_AudioManagerUpdate,
+                         (void**)&g_origAudioManagerUpdate, "AudioManager::Update");
+    }
+
     if (config.logTelemetry)
     {
         InstallEntryHook(SIG_SET_SAMPLE_RATE_BODY, 7, (uintptr_t)&Hook_SetSampleRateBody,
                          (void**)&g_origSetSampleRateBody, "SetAudioSampleRate body");
 
-        InstallEntryHook(SIG_AUDIOMANAGER_UPDATE, 7, (uintptr_t)&Hook_AudioManagerUpdate,
-                         (void**)&g_origAudioManagerUpdate, "AudioManager::Update");
         InstallEntryHook(SIG_AUDIOSYSTEM_RENDER, 10, (uintptr_t)&Hook_AudioSystemRender,
                          (void**)&g_origAudioSystemRender, "AudioSystem::Render");
         InstallEntryHook(SIG_CMDQUEUE_PUSH, 5, (uintptr_t)&Hook_CmdQueuePush,

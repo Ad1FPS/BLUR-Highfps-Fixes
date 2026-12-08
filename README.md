@@ -1,6 +1,6 @@
 # Blur High-FPS Audio & Menu Fix (`dinput8.dll`)
 
-A lightweight 32-bit `dinput8.dll` proxy that fixes two high-framerate (>60 FPS) bugs in *Blur* (2010 PC, Patch 1.2) without modifying `Blur.exe`: the warbling engine/SFX audio, and menus that skip several entries per key press.
+A lightweight 32-bit `dinput8.dll` proxy that fixes high-framerate (>60 FPS) bugs in *Blur* (2010 PC, Patch 1.2) without modifying `Blur.exe`: the warbling engine/SFX audio, AI car sounds clipping on and off in crowded packs, and menus that skip several entries per key press.
 
 Tested on a Patch 1.2 `Blur.exe`, both unmodified and with the PCGamingWiki 120 FPS hex edit. See [Tested On](#tested-on) for details and how to check your own copy.
 
@@ -13,6 +13,10 @@ In *Blur* Patch 1.2, the main loop (`0x00422610`) steps physics at a fixed tick 
 1. `CameraManager::Update` (`0x004096C0`) receives `dt = 0.0f` and overwrites `camera->dt` (`[ecx+0x9C]`) with `0.0f`.
 2. Every audio subsystem queries `Camera::GetVelocity` (`0x005894B0`) for `ListenerVelocity`. When `camera->dt <= 1e-5f`, it returns `(0, 0, 0)` even while the car is moving at 50–70 m/s.
 3. `DopplerShift` (`0x00573580`) therefore sees `ListenerVelocity` flip-flopping between car speed and `0 m/s` at 80–100+ Hz, rapidly frequency-modulating engine and SFX pitch (~±3 semitones) into a robotic warble while non-positional music stays mostly intact.
+
+### What Caused the Clipping Car Sounds
+
+The game switches an AI car's audio off when it gets far enough away and back on when it comes close. To stop that from flickering at the boundary, it waits `Audio.MessageHandler.Vehicles.DistanceScalingSuspendDelay` before switching, and that delay is counted in **rendered frames** (default `30`). At 60 FPS that's half a second; at 280 FPS it's ~107 ms. In a bunched-up pack, cars right at the cut-off distance flip in and out constantly (telemetry: 23-37 suspends per second during a race), which sounds like effects around you clipping on and off.
 
 ### What Caused the Menu Bug
 
@@ -29,6 +33,8 @@ See [docs/analysis.md](docs/analysis.md) for the full reverse-engineering breakd
 - **`FixAudioClockFloat=1`:** Restores the `1/60` constant read by the audio clock/tempo node (`0x00570860`), which the PCGamingWiki 120 FPS hex edit accidentally overwrites in the shared `.rdata` float pool.
 - **`FixScratchBuffer=0` (optional, off by default):** Can expand `AudioGraph::Process`'s hardcoded 7-thread DSP scratch pool (`0x00563215`) to 64 slots. Telemetry showed Blur never uses more than 7 worker slots, so it's normally not needed.
 - **`FixMenuRepeat=1`:** Hooks `Input::IsRepeat` (`0x008434C0`) and evaluates the game's delay/period against real time since the press (converted to a virtual `60 Hz` count, adjustable with `MenuRepeatHz`) instead of rendered frames. The first press still registers on the exact frame; repeats land where they would at 60 FPS.
+- **`FixVehicleSuspendDelay=1`:** Measures the frame rate (smoothed) once per audio frame and scales the suspend delay so it stays at the intended ~0.5 s (e.g. ~140 frames at 280 FPS). It is never set below the game's own `30`. With it, suspends dropped from 23-37/s to 0-1/s in the same kind of race.
+- **`MaxAudiblePerks=-1` (optional):** The game lets at most `4` power-up sounds play at once. Set this to `1`..`16` to change that cap; `-1` keeps the game's value.
 - **Zero-overhead release mode:** `LogTelemetry=0` by default — no log file is created and telemetry-only hooks/checks are skipped unless you explicitly turn logging on.
 
 ---
@@ -55,6 +61,8 @@ All options live under `[AudioFix]` and take effect on the next game launch (`1`
 | `FixCameraVelocity` | `1` | Preserves the last valid camera velocity across 0-tick high-FPS frames (`150 ms` freshness window). |
 | `FixMenuRepeat` | `1` | Makes menu auto-repeat time-based so tapping/holding arrows or the D-pad behaves like at 60 FPS. |
 | `MenuRepeatHz` | `60` | Reference rate for menu repeat timing (`20`..`240`). Lower = slower repeats. |
+| `FixVehicleSuspendDelay` | `1` | Keeps the AI-car audio suspend/resume debounce at ~0.5 s at any frame rate instead of 30 rendered frames. |
+| `MaxAudiblePerks` | `-1` | Maximum power-up sounds audible at once (`1`..`16`, game default `4`). `-1` leaves the game's value untouched. |
 | `FixTimerResolution` | `1` | Calls `timeBeginPeriod(1)` while the game runs to prevent 15.6 ms `Sleep` stalls on the DirectSound thread. |
 | `AudioSleepMs` | `1` | Value written to `Audio.PC.Engine.AudioSleep` (game default is `5`; range `-1`..`10`, `-1` leaves the game's value untouched). |
 | `FixAudioClockFloat` | `1` | Restores `1/60` for the audio clock node at `0x00570860` (fixes hex-edit collateral). |
@@ -107,6 +115,7 @@ verify_sigs.exe "C:\path\to\Blur\Blur.exe"
 
 ## Known Issues
 
+- In a very dense pack (20 cars close together, lots of power-ups) some sounds may still drop out. That is most likely the engine's overall voice limit, which this fix does not change; the on/off clipping is what was fixed.
 - Thumbstick-driven menu scrolling uses a separate input path and was not changed. Report it in Issues if stick navigation still feels too fast at high FPS.
 
 ---

@@ -45,9 +45,17 @@ const char kDefaultIni[] =
     "FixMenuRepeat=1\r\n"
     "\r\n"
     "; Reference rate for menu auto-repeat timing (20-240, default 60). Lower = slower repeats.\r\n"
-    "MenuRepeatHz=60\r\n";
+    "MenuRepeatHz=60\r\n"
+    "\r\n"
+    "; Keep the AI-car audio suspend/resume debounce at its intended ~0.5 s at any\r\n"
+    "; frame rate (the game counts it in frames, so at high FPS cars cut in and out).\r\n"
+    "FixVehicleSuspendDelay=1\r\n"
+    "\r\n"
+    "; Maximum number of power-up sounds audible at once (game default 4, range 1-16).\r\n"
+    "; -1 leaves the game's value untouched.\r\n"
+    "MaxAudiblePerks=-1\r\n";
 
-AudioFixConfig g_config = { true, false, false, true, 1, true, true, true, 60 };
+AudioFixConfig g_config = { true, false, false, true, 1, true, true, true, 60, true, -1 };
 
 char g_moduleDir[MAX_PATH] = { 0 };
 char g_iniPath[MAX_PATH * 2] = { 0 };
@@ -152,6 +160,16 @@ void Config_Load(HMODULE hSelfModule)
     if (g_config.menuRepeatHz > 240)
     {
         g_config.menuRepeatHz = 240;
+    }
+    g_config.fixVehicleSuspendDelay = ReadBool("FixVehicleSuspendDelay", true);
+    g_config.maxAudiblePerks = ReadInt("MaxAudiblePerks", -1);
+    if (g_config.maxAudiblePerks < 1)
+    {
+        g_config.maxAudiblePerks = -1;
+    }
+    if (g_config.maxAudiblePerks > 16)
+    {
+        g_config.maxAudiblePerks = 16;
     }
 }
 
