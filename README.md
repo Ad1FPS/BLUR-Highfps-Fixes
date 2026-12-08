@@ -4,6 +4,8 @@ A lightweight 32-bit `dinput8.dll` proxy that fixes high-framerate (>60 FPS) bug
 
 Tested in-game on a Patch 1.2 `Blur.exe` with the PCGamingWiki 120 FPS hex edit. See [Tested On](#tested-on) for details and how to check your own copy.
 
+> Built with AI assistance (Claude and DeepSeek), tested by a human in-game. See [AI Disclosure](#ai-disclosure).
+
 ---
 
 ## What Caused the Audio Bug
@@ -125,7 +127,12 @@ Other builds may behave differently. Before patching, the DLL checks every spot 
 ---
 
 ## Credits
-Created by **Ad1FPS**.
+- **Ad1FPS**: project owner. Found the problems, set the direction, did all the in-game testing and decided what ships.
+- **Claude (Anthropic), via Claude Code**: reverse engineering of `Blur.exe`, analysis, fix design, code review, builds and verification, documentation.
+- **DeepSeek**: wrote the C++ code from Claude's task specifications.
+
+## AI Disclosure
+This project was built with heavy use of AI, openly. The reverse engineering, the analysis in [docs/analysis.md](docs/analysis.md), the code and most of this README were produced by AI models (listed above), working under the direction of a human who tested every change in the actual game before it was released. Each fix was checked with the game's own telemetry and hands-on play, not just by reading the code. Review the source yourself if you want to; it's all here, and every code location the DLL patches is listed in `src/signatures.h` and checked against the expected bytes before patching.
 
 ## License
 MIT, see [LICENSE](LICENSE).
